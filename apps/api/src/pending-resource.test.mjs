@@ -138,6 +138,40 @@ const errorText = (result) => result.content?.map((item) => item.text).join("\n"
 const fileExists = (path) => stat(path).then(() => true, () => false);
 
 describe("pending resource uploads", () => {
+  test("serves original image bytes for legacy thumbnail URLs before and after binding", async () => {
+    const { fetchApp, callTool, upload } = await createInstance();
+    const { uploaded } = await upload();
+    const headers = { Authorization: `Bearer ${MCP_TOKEN}` };
+
+    for (const bound of [false, true]) {
+      if (bound) {
+        const created = await callTool("create_memo", {
+          notebookId: "nb_uploads",
+          title: "Original image",
+          contentMarkdown: uploaded.markdownImage,
+          resourceIds: [uploaded.resourceId],
+        });
+        expect(created.isError).toBe(false);
+      }
+
+      for (const query of ["", "?w=64", "?w=invalid", "?w=64&w=128"]) {
+        const response = await fetchApp(`${uploaded.url}${query}`, { headers });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("Content-Type")).toBe("image/png");
+        expect(response.headers.get("Content-Length")).toBe(String(PNG.byteLength));
+        expect(Buffer.from(await response.arrayBuffer()).equals(PNG)).toBe(true);
+      }
+
+      const range = await fetchApp(`${uploaded.url}?w=64`, {
+        headers: { ...headers, Range: "bytes=0-7" },
+      });
+      expect(range.status).toBe(206);
+      expect(range.headers.get("Content-Range")).toBe(`bytes 0-7/${PNG.byteLength}`);
+      expect(Buffer.from(await range.arrayBuffer()).equals(PNG.subarray(0, 8))).toBe(true);
+      expect((await fetchApp(`${uploaded.url}?w=64`)).status).toBe(401);
+    }
+  });
+
   test("uploads a file without a memo, then creates the memo and binds it in one operation", async () => {
     const { sqlite, resourcesDirectory, fetchApp, callTool, issue, count } = await createInstance();
     const ticket = await issue({ kind: "image", mimeType: "image/png", byteSize: PNG.byteLength, filename: "pixel.png", label: "A pixel" });

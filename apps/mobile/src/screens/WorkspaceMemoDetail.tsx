@@ -4,7 +4,6 @@ import {
   docToMarkdown,
   emptyDoc,
   markdownToDoc,
-  RESOURCE_THUMBNAIL_DEFAULT_WIDTH,
   parseDiagramDocument,
   type MemoDetail,
   type Notebook,
@@ -843,7 +842,6 @@ export const MemoDetailModal = ({
       cacheLimit: RESOURCE_DATA_URL_CACHE_LIMIT,
       getResourceBlob: client.getResourceBlob,
       onFailure: imageLoadFailureNotifier,
-      thumbnailWidth: RESOURCE_THUMBNAIL_DEFAULT_WIDTH,
       token: session?.token,
     });
   }, [client, imageLoadFailureNotifier, session?.baseUrl, session?.token]);
