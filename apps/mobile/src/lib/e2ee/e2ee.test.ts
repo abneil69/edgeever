@@ -9,6 +9,7 @@ import {
   initializeWorkspaceKeyring,
   parseEncryptedNoteEnvelope,
   webCryptoE2eeProvider,
+  type WorkspaceE2eeKeyringUpsertPayload,
 } from "@edgeever/shared";
 
 const defaultAsyncStorage = new Map<string, string>();
@@ -362,3 +363,112 @@ describe("Mobile E2EE crypto provider, session manager, biometric store, and sec
     expect(revisionSrc).toContain("setDecryptedRevisionMarkdown(\"\")");
   });
 });
+
+for (const operation of ["initialize", "unlock", "rotate"] as const) {
+  for (const cancel of ["lock", "scope"] as const) {
+    for (const stage of operation === "unlock" ? ["kdf"] : ["kdf", "write"]) {
+      test(`E2EE ${operation} cancels and zeroizes on ${cancel} during ${stage}`, async () => {
+        const storage = createMemoryAsyncStorage();
+        let tracking = false;
+        let paused = false;
+        let enter!: () => void;
+        let release!: () => void;
+        const entered = new Promise<void>((resolve) => { enter = resolve; });
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const keys: Uint8Array[] = [];
+        const provider = {
+          ...webCryptoE2eeProvider,
+          randomBytes: async (length: number) => {
+            const bytes = await webCryptoE2eeProvider.randomBytes(length);
+            if (tracking && length === 32) keys.push(bytes);
+            return bytes;
+          },
+          pbkdf2Sha256: async (passphrase: string, salt: Uint8Array, iterations: number, length: number) => {
+            if (tracking && stage === "kdf" && !paused) {
+              paused = true;
+              enter();
+              await gate;
+            }
+            return webCryptoE2eeProvider.pbkdf2Sha256(passphrase, salt, iterations, length);
+          },
+          aesGcmDecrypt: async (key: Uint8Array, iv: Uint8Array, ciphertext: Uint8Array, aad?: Uint8Array) => {
+            const bytes = await webCryptoE2eeProvider.aesGcmDecrypt(key, iv, ciphertext, aad);
+            if (tracking && bytes.length === 32) keys.push(bytes);
+            return bytes;
+          },
+        };
+        const manager = new MobileE2eeSessionManager({ storage, provider });
+        await manager.setScope("account-a");
+        const putKeyring = async (payload: WorkspaceE2eeKeyringUpsertPayload) => {
+          if (tracking && stage === "write") { enter(); await gate; }
+          return { configured: true as const, keyring: { ...payload, revision: 1, createdAt: "2026-11-29T00:00:00.000Z", updatedAt: "2026-11-29T00:00:00.000Z" } };
+        };
+        if (operation !== "initialize") {
+          await manager.initializePassphrase("race-password", putKeyring);
+          if (operation === "unlock") await manager.lock("manual");
+        }
+        const cachedBefore = JSON.stringify([...storage.map]);
+        tracking = true;
+        let pending: Promise<unknown>;
+        if (operation === "initialize") pending = manager.initializePassphrase("race-password", putKeyring);
+        else if (operation === "unlock") pending = manager.unlockWithPassphrase("race-password");
+        else pending = manager.rotatePassphrase("race-password", "next-password", putKeyring);
+        await entered;
+        const cancelled = pending.catch((error) => error);
+        if (cancel === "lock") await manager.lock("system");
+        else await manager.setScope("account-b");
+        release();
+        expect(await cancelled).toMatchObject({ code: "e2ee_session_cancelled" });
+        expect(manager.getSnapshot().unlocked).toBe(false);
+        if (cancel === "scope") expect(manager.getSnapshot().keyring).toBeNull();
+        expect(keys.length).toBeGreaterThan(0);
+        expect(keys.every((key) => key.every((byte) => byte === 0))).toBe(true);
+        expect(JSON.stringify([...storage.map])).toBe(cachedBefore);
+        expect(() => manager.exportMasterKeyBase64ForBiometric()).toThrow("Unlock");
+      });
+    }
+  }
+}
+
+
+for (const method of ["passphrase", "biometric"] as const) {
+  for (const cancel of ["lock", "scope"] as const) {
+    test(`mobile ${method} unlock ignores a late cached keyring after ${cancel}`, async () => {
+      const storage = createMemoryAsyncStorage();
+      const seeded = new MobileE2eeSessionManager({ storage, provider: webCryptoE2eeProvider });
+      await seeded.setScope("account-a");
+      await seeded.initializePassphrase("cached-password", async (payload) => ({
+        configured: true,
+        keyring: { ...payload, revision: 1, createdAt: "2026-11-29T00:00:00.000Z", updatedAt: "2026-11-29T00:00:00.000Z" },
+      }));
+      const exported = seeded.exportMasterKeyBase64ForBiometric();
+      await seeded.lock("manual");
+      let entered!: () => void;
+      let release!: () => void;
+      const readStarted = new Promise<void>((resolve) => { entered = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const delayedStorage = {
+        ...storage,
+        getItem: async (key: string) => {
+          if (key.endsWith("account-a")) { entered(); await gate; }
+          return storage.getItem(key);
+        },
+      };
+      const manager = new MobileE2eeSessionManager({ storage: delayedStorage, provider: webCryptoE2eeProvider });
+      const pendingScope = manager.setScope("account-a");
+      const pending = method === "biometric"
+        ? manager.unlockWithMasterKeyBase64(exported.keyId, exported.masterKeyBase64)
+        : manager.unlockWithPassphrase("cached-password");
+      const cancelled = pending.catch((error) => error);
+      await readStarted;
+      if (cancel === "lock") await manager.lock("system");
+      else await manager.setScope("account-b");
+      release();
+      await pendingScope;
+      expect(await cancelled).toMatchObject({ code: "e2ee_session_cancelled" });
+      expect(manager.getSnapshot().unlocked).toBe(false);
+      expect(manager.getSnapshot().keyring).toBeNull();
+      expect(() => manager.exportMasterKeyBase64ForBiometric()).toThrow("Unlock");
+    });
+  }
+}

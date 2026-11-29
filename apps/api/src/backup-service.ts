@@ -5,6 +5,7 @@ import {
   docToText,
   emptyDoc,
   hasEncryptedNoteFencePrefix,
+  hasEncryptedNoteMarker,
   normalizeTags,
   parseEncryptedNoteEnvelope,
   serializeEncryptedNoteEnvelope,
@@ -304,6 +305,13 @@ export const restoreJsonMemos = async (
       const parsedRevJson = parseBackupDoc(revision.contentJson);
       const revMarkdown = revision.contentMarkdown || docToMarkdown(parsedRevJson);
       const revEnvelope = parseEncryptedNoteEnvelope(revMarkdown);
+      if (envelope && !revEnvelope) {
+        throw new AppError(
+          "encrypted_memo_plaintext_revision_forbidden",
+          "Encrypted notes cannot be restored with plaintext revisions.",
+          400,
+        );
+      }
       if (hasEncryptedNoteFencePrefix(revMarkdown) && !revEnvelope) {
         throw new AppError(
           "invalid_encrypted_memo",
@@ -323,6 +331,17 @@ export const restoreJsonMemos = async (
 
   if (encryptedMemoIds.length > 0) {
     const placeholders = encryptedMemoIds.map(() => "?").join(", ");
+    const existingMemos = await db.prepare(
+      `SELECT m.id, c.content_markdown FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+       WHERE m.workspace_id = ? AND m.id IN (${placeholders})`,
+    ).bind(workspaceId, ...encryptedMemoIds).all<{ id: string; content_markdown: string }>();
+    if (existingMemos.results.some((memo) => !hasEncryptedNoteMarker(memo.content_markdown))) {
+      throw new AppError(
+        "encrypted_memo_conversion_forbidden",
+        "Plaintext notes cannot be converted to encrypted notes by restoring a backup. Create a new encrypted note instead.",
+        409,
+      );
+    }
     const existingResource = await db
       .prepare(
         `SELECT memo_id FROM resources
@@ -457,6 +476,13 @@ export const restoreJsonMemos = async (
         const parsedRevisionJson = parseBackupDoc(revision.contentJson);
         const rawRevisionMarkdown = revision.contentMarkdown || docToMarkdown(parsedRevisionJson);
         const revisionEnvelope = parseEncryptedNoteEnvelope(rawRevisionMarkdown);
+        if (isEncrypted && !revisionEnvelope) {
+          throw new AppError(
+            "encrypted_memo_plaintext_revision_forbidden",
+            "Encrypted notes cannot be restored with plaintext revisions.",
+            400,
+          );
+        }
         const revisionEncrypted = revisionEnvelope !== null;
         const revisionMarkdown = revisionEnvelope ? serializeEncryptedNoteEnvelope(revisionEnvelope) : rawRevisionMarkdown;
         const revisionJson = revisionEncrypted ? emptyDoc() : parsedRevisionJson;

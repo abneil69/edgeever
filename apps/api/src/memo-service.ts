@@ -1,10 +1,7 @@
 import {
-  hasDiagramDocumentMarker,
   hasEncryptedNoteFencePrefix,
   hasEncryptedNoteMarker,
-  hasInfographicDocumentMarker,
   hasPosterDocumentMarker,
-  hasTableDocumentMarker,
   parseEncryptedNoteEnvelope,
   parsePosterDocument,
   serializeEncryptedNoteEnvelope,
@@ -1470,41 +1467,25 @@ export const updateMemoRecord = async (
       status: 409,
     };
   }
-  const convertingToEncrypted = !currentEncrypted && nextEncrypted;
-  if (convertingToEncrypted) {
-    if (
-      hasPosterDocumentMarker(current.content_markdown)
-      || hasTableDocumentMarker(current.content_markdown)
-      || hasDiagramDocumentMarker(current.content_markdown)
-      || hasInfographicDocumentMarker(current.content_markdown)
-    ) {
+  const sealingNewEncryptedMemo = !currentEncrypted && nextEncrypted;
+  if (sealingNewEncryptedMemo) {
+    const pristineBody = current.revision === 0
+      && current.content_markdown === ""
+      && current.content_text === ""
+      && docToMarkdown(currentContentJson) === "";
+    const existingState = pristineBody
+      ? await db.prepare(
+          `SELECT 1 AS present FROM memo_revisions WHERE memo_id = ?
+           UNION ALL SELECT 1 FROM resources WHERE memo_id = ? AND is_deleted = 0
+           UNION ALL SELECT 1 FROM resource_uploads WHERE memo_id = ?
+           UNION ALL SELECT 1 FROM memo_shares WHERE memo_id = ?
+           LIMIT 1`,
+        ).bind(id, id, id, id).first<{ present: number }>()
+      : null;
+    if (!pristineBody || existingState) {
       return {
-        error: "encrypted_memo_structured_forbidden",
-        message: "Structured notes cannot be converted to encrypted notes.",
-        status: 409,
-      };
-    }
-    const existingResource = await db
-      .prepare(`SELECT id FROM resources WHERE memo_id = ? AND is_deleted = 0 LIMIT 1`)
-      .bind(id)
-      .first<{ id: string }>();
-    if (existingResource) {
-      return {
-        error: "encrypted_memo_resources_forbidden",
-        message: "Remove all images and attachments before encrypting this note.",
-        status: 409,
-      };
-    }
-    const pendingUpload = await db
-      .prepare(
-        `SELECT id FROM resource_uploads WHERE memo_id = ? AND workspace_id = ? AND expires_at > ? LIMIT 1`,
-      )
-      .bind(id, workspaceId, now)
-      .first<{ id: string }>();
-    if (pendingUpload) {
-      return {
-        error: "encrypted_memo_resources_forbidden",
-        message: "Finish or cancel pending uploads before encrypting this note.",
+        error: "encrypted_memo_conversion_forbidden",
+        message: "Plaintext notes cannot be converted to encrypted notes. Create a new encrypted note instead.",
         status: 409,
       };
     }
@@ -1589,21 +1570,7 @@ export const updateMemoRecord = async (
   }
 
   const nextRevision = current.revision + 1;
-  const encryptionCleanupStatements: PreparedStatementAdapter[] = convertingToEncrypted
-    ? [
-        db.prepare(`DELETE FROM memo_revisions WHERE memo_id = ?`).bind(id),
-        db.prepare(
-          `DELETE FROM memo_share_slug_claims
-           WHERE workspace_id = ?
-             AND slug IN (
-               SELECT slug FROM memo_shares
-               WHERE workspace_id = ? AND memo_id = ? AND slug IS NOT NULL
-             )`,
-        ).bind(workspaceId, workspaceId, id),
-        db.prepare(`DELETE FROM memo_shares WHERE workspace_id = ? AND memo_id = ?`).bind(workspaceId, id),
-      ]
-    : [];
-  const revisionStatements = convertingToEncrypted
+  const revisionStatements = sealingNewEncryptedMemo
     ? []
     : (await shouldSnapshotMemoRevisionService(db, current, title, JSON.stringify(tags), contentHash, updatedAt))
       ? [createMemoRevisionStatementService(db, current, actorLabel, updatedAt)]
@@ -1639,7 +1606,6 @@ export const updateMemoRecord = async (
 
   await db.batch([
     ...(commit?.before ?? []),
-    ...encryptionCleanupStatements,
     ...revisionStatements,
     ...releaseResourceStatements,
     db

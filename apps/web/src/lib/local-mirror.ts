@@ -1,5 +1,6 @@
 import { clearAiBodyDraftScope } from "./ai-body-draft-store";
 import {
+  assertMemoEncryptionTransition,
   DEFAULT_MEMO_TITLE,
   createExcerpt,
   docToMarkdown,
@@ -30,7 +31,7 @@ import {
   type TagSummary,
   type TiptapDoc,
 } from "@edgeever/shared";
-import { liveQuery } from "dexie";
+import Dexie, { liveQuery } from "dexie";
 import type { MemoFilterMode, MemoSortMode } from "@/lib/app-helpers";
 import { api, type SyncChangesResponse } from "@/lib/api";
 import { localDb, selectNewestLocalDraft, type LocalDraft, type LocalMemo, type LocalNotebook, type LocalResource, type LocalRevision } from "@/lib/local-db";
@@ -39,6 +40,9 @@ import { NotebookNotEmptyError, notebooksBlockedByPendingDeletes } from "@/lib/n
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
+import { assertLocalMemoReadyForEncryption } from "./e2ee/memo-encryption-guard";
+import { removeEmergencyDraft } from "./emergency-draft";
+import { removeOutlineSnapshot } from "./editor-outline-state";
 
 export type LocalMemoListParams = {
   notebookId?: string | null;
@@ -123,8 +127,22 @@ const toSummary = (memo: MemoDetail): MemoSummary => {
   };
 };
 
+const clearEncryptedMemoPlaintext = async (scope: string, memo: MemoDetail) => {
+  if (!hasEncryptedNoteMarker(memo.contentMarkdown)) return;
+  await localDb.revisions.where("memoId").equals(memo.id)
+    .filter((revision) => revision.scope === scope && !hasEncryptedNoteMarker(revision.contentMarkdown)).delete();
+  await localDb.drafts.delete(memo.id);
+  // Keep the fallback draft if the IndexedDB write is rolled back.
+  let transaction = Dexie.currentTransaction!;
+  while (transaction.parent) transaction = transaction.parent;
+  transaction.on("complete", () => {
+    removeEmergencyDraft(memo.id);
+    removeOutlineSnapshot(memo.id);
+  });
+};
+
 const replaceScope = async (scope: string, notebooks: Notebook[], memos: MemoDetail[]) => {
-  await localDb.transaction("rw", [localDb.notebooks, localDb.memos, localDb.revisions, localDb.resources], async () => {
+  await localDb.transaction("rw", [localDb.notebooks, localDb.memos, localDb.revisions, localDb.resources, localDb.drafts], async () => {
     const pendingLocalResources = (await localDb.resources.where("scope").equals(scope).toArray())
       .filter((resource) => resource.id.startsWith("local_resource_"));
     await localDb.notebooks.where("scope").equals(scope).delete();
@@ -133,6 +151,7 @@ const replaceScope = async (scope: string, notebooks: Notebook[], memos: MemoDet
     await localDb.resources.where("scope").equals(scope).delete();
     await localDb.notebooks.bulkPut(notebooks.map((notebook) => ({ ...notebook, scope })));
     await localDb.memos.bulkPut(memos.map((memo) => ({ ...sanitizeMemoForLocalMirror(memo), scope })));
+    for (const memo of memos) await clearEncryptedMemoPlaintext(scope, memo);
     await localDb.resources.bulkPut(pendingLocalResources);
   });
 };
@@ -144,17 +163,13 @@ const applyChanges = async (scope: string, changes: SyncChangesResponse["changes
         if (change.operation === "delete" || !change.memo) {
           await localDb.memos.delete([scope, change.entityId]);
         } else {
-          const previous = await localDb.memos.get([scope, change.entityId]);
           const nextIsEncrypted = isValidEncryptedNoteEnvelope(change.memo.contentMarkdown);
           if (hasEncryptedNoteFencePrefix(change.memo.contentMarkdown) && !nextIsEncrypted) {
             throw new Error("Encrypted note content must be a single valid edgeever-encrypted-note envelope.");
           }
           const next = sanitizeMemoForLocalMirror(change.memo);
           await localDb.memos.put({ ...next, scope });
-          if (nextIsEncrypted && (!previous || !hasEncryptedNoteMarker(previous.contentMarkdown))) {
-            await localDb.revisions.where("scope").equals(scope).filter((rev) => rev.memoId === change.entityId).delete();
-            await localDb.drafts.delete(change.entityId);
-          }
+          await clearEncryptedMemoPlaintext(scope, next);
         }
         continue;
       }
@@ -335,7 +350,10 @@ export const getLocalMemo = async (scope: string, memoId: string) => {
 };
 
 export const putLocalMemo = async (scope: string, memo: MemoDetail) => {
-  await localDb.memos.put({ ...sanitizeMemoForLocalMirror(memo), scope });
+  await localDb.transaction("rw", [localDb.memos, localDb.revisions, localDb.drafts], async () => {
+    await localDb.memos.put({ ...sanitizeMemoForLocalMirror(memo), scope });
+    await clearEncryptedMemoPlaintext(scope, memo);
+  });
 };
 
 export const isLocalMemoId = (memoId: string) => memoId.startsWith("local_");
@@ -485,6 +503,8 @@ export const putLocalMemoUpdate = async (
     throw new Error("Encrypted note content must be a single valid edgeever-encrypted-note envelope.");
   }
   const wasEncrypted = hasEncryptedNoteMarker(memo.contentMarkdown);
+  if (isEncrypted) await assertLocalMemoReadyForEncryption(memo.id, memo.revision);
+  assertMemoEncryptionTransition(memo.contentMarkdown, nextMarkdown);
   if (wasEncrypted && !isEncrypted && input.e2eeTransition !== "decrypt") {
     throw new Error("encrypted_memo_decrypt_requires_intent: Decrypting an encrypted note requires explicit e2eeTransition.");
   }
@@ -503,14 +523,6 @@ export const putLocalMemoUpdate = async (
     updatedAt: new Date().toISOString(),
   };
   await putLocalMemo(scope, updatedMemo);
-  if (isEncrypted && !wasEncrypted) {
-    await localDb.revisions
-      .where("scope")
-      .equals(scope)
-      .filter((rev) => rev.memoId === memo.id && !hasEncryptedNoteMarker(rev.contentMarkdown))
-      .delete();
-    await localDb.drafts.delete(memo.id);
-  }
   return updatedMemo;
 };
 

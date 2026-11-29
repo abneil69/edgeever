@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { NotebookNotEmptyError } from "./notebook-delete.ts";
-import { IDBKeyRange, indexedDB } from "fake-indexeddb";
+import { IDBIndex, IDBKeyRange, indexedDB } from "fake-indexeddb";
 
 globalThis.indexedDB = indexedDB;
 globalThis.IDBKeyRange = IDBKeyRange;
@@ -541,7 +541,7 @@ describe("local mirror", () => {
     }
   });
 
-  test("putLocalMemoUpdate removes only non-encrypted local revisions when transitioning plaintext back to encrypted", async () => {
+  test("local updates reject plaintext conversion, while received ciphertext cleanup and explicit decryption remain available", async () => {
     const scope = createLocalDataScope("https://demo.edgeever.org", "user-e2ee");
     const encryptedEnvelope = "```edgeever-encrypted-note\n{\"v\":1,\"alg\":\"A256GCM\",\"keyId\":\"ek_test1234\",\"wrappedDek\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"dekIv\":\"AAAAAAAAAAAAAAAA\",\"iv\":\"AAAAAAAAAAAAAAAA\",\"ciphertext\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}\n```";
     const memo = {
@@ -593,12 +593,16 @@ describe("local mirror", () => {
       },
     ]);
 
-    const updated = await putLocalMemoUpdate(scope, memo, {
-      title: "Vault",
-      contentJson: { type: "doc", content: [{ type: "paragraph" }] },
-      contentMarkdown: encryptedEnvelope,
-      tags: ["vault"],
-    });
+    await expect(putLocalMemoUpdate(scope, memo, {
+      title: "Vault", contentJson: { type: "doc", content: [{ type: "paragraph" }] },
+      contentMarkdown: encryptedEnvelope, tags: ["vault"],
+    })).rejects.toMatchObject({ code: "encrypted_memo_conversion_forbidden" });
+    expect(await getLocalMemo(scope, memo.id)).toEqual(memo);
+    expect((await listLocalMemoRevisions(scope, memo.id)).revisions).toHaveLength(2);
+
+    // Remote ciphertext acceptance is distinct from a local conversion request.
+    await putLocalMemo(scope, { ...memo, contentMarkdown: encryptedEnvelope });
+    const updated = await getLocalMemo(scope, memo.id);
     expect(updated.encrypted).toBe(true);
     expect(updated.excerpt).toBe("");
     expect(updated.contentText).toBe("");
@@ -627,5 +631,149 @@ describe("local mirror", () => {
     expect(decrypted.encrypted).toBeUndefined();
     expect(decrypted.contentMarkdown).toBe("Explicit plain");
     expect(decrypted.excerpt).toBe("Explicit plain");
+    await expect(putLocalMemoUpdate(scope, decrypted, {
+      title: "Vault", contentJson: { type: "doc", content: [{ type: "paragraph" }] },
+      contentMarkdown: encryptedEnvelope, tags: ["vault"],
+    })).rejects.toMatchObject({ code: "encrypted_memo_conversion_forbidden" });
   });
+});
+
+
+test("encrypted writes reject temporary, revision-zero, and pending-create notes without changing storage", async () => {
+  const { encryptNoteContent, emptyDoc } = await import("@edgeever/shared");
+  const { createWebRepository } = await import("./repository.ts");
+  const { queueMemoCreate, queueMemoUpdate } = await import("./sync-queue.ts");
+  const scope = "encryption-guard";
+  const original = await createLocalMemo(scope, { notebookId: "nb-guard", contentMarkdown: "plain body" });
+  for (const [id, revision, pendingCreate] of [["local_guard", 2, false], ["memo_local_guard", 2, false], ["local:guard", 2, false], ["memo-zero", 0, false], ["memo-pending", 2, true]]) {
+    const memo = { ...original, id, revision };
+    await putLocalMemo(scope, memo);
+    if (pendingCreate) await queueMemoCreate(scope, { temporaryId: id, notebookId: memo.notebookId, title: "", contentMarkdown: "plain body", tags: [], createdAt: memo.createdAt, updatedAt: memo.updatedAt });
+    const sealed = await encryptNoteContent({ memoId: id, keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "plain body" });
+    const payload = { title: "", tags: [], contentJson: emptyDoc(), contentMarkdown: sealed.markdown, expectedRevision: revision, expectedContentHash: memo.contentHash };
+    const beforeQueue = await localDb.syncQueue.toArray();
+    for (const write of [() => putLocalMemoUpdate(scope, memo, payload), () => createWebRepository(scope).updateMemo(memo, payload), () => queueMemoUpdate({ ...payload, memoId: id }, scope)]) {
+      await expect(write()).rejects.toMatchObject({ code: "e2ee_memo_not_synced" });
+      expect(await getLocalMemo(scope, id)).toEqual(memo);
+      expect(await localDb.syncQueue.toArray()).toEqual(beforeQueue);
+    }
+  }
+  const sealed = await encryptNoteContent({ memoId: "memo-synced", keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "synced body" });
+  const memo = { ...original, id: "memo-synced", revision: 2, contentMarkdown: sealed.markdown };
+  await putLocalMemo(scope, memo);
+  const input = { title: "", tags: [], contentJson: emptyDoc(), contentMarkdown: sealed.markdown };
+  await putLocalMemoUpdate(scope, memo, input);
+  await queueMemoUpdate({ ...input, memoId: memo.id, expectedRevision: memo.revision, expectedContentHash: memo.contentHash }, scope);
+  expect((await getLocalMemo(scope, memo.id)).contentMarkdown).toBe(sealed.markdown);
+  expect((await localDb.syncQueue.get(`memo.update:${memo.id}`)).payload.contentMarkdown).toBe(sealed.markdown);
+});
+
+test("remote detail and incremental encryption clear plaintext history, drafts, and emergency copies", async () => {
+  const { encryptNoteContent, emptyDoc } = await import("@edgeever/shared");
+  const { createWebRepository } = await import("./repository.ts");
+  const { persistEmergencyDraft, readEmergencyDraft } = await import("./emergency-draft.ts");
+  const { writeOutlineSnapshot, readOutlineSnapshot } = await import("./editor-outline-state.ts");
+  const originalWindow = globalThis.window;
+  const originalGetMemo = api.getMemo;
+  const originalChanges = api.syncChanges;
+  const values = new Map();
+  globalThis.window = { ...originalWindow, localStorage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) }, dispatchEvent: () => {}, setTimeout };
+  try {
+    const scope = "remote-encryption-cleanup";
+    const base = await createLocalMemo(scope, { notebookId: "nb-1", title: "Neutral", contentMarkdown: "old plain secret" });
+    const memo = { ...base, id: "memo-ready", revision: 1 };
+    await putLocalMemo(scope, memo);
+    const draft = { memoId: memo.id, title: "Neutral", tagsText: "", contentJson: memo.contentJson, updatedAt: memo.updatedAt };
+    await localDb.drafts.put(draft);
+    persistEmergencyDraft(draft);
+    const revision = { id: "rev-plain", memoId: memo.id, revision: 0, title: "Neutral", tags: [], contentMarkdown: "old plain secret", contentText: "old plain secret", contentHash: "plain", createdBy: "test", createdAt: memo.createdAt };
+    const sealed = await encryptNoteContent({ memoId: memo.id, keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "old plain secret" });
+    await putLocalMemoRevisions(scope, [revision, { ...revision, id: "rev-encrypted", contentMarkdown: sealed.markdown }]);
+    await putLocalMemoRevisions("other-account", [revision]);
+    const cipher = { ...memo, revision: 2, contentHash: "cipher-hash", contentMarkdown: sealed.markdown, contentJson: emptyDoc(), contentText: "", excerpt: "", encrypted: true };
+    writeOutlineSnapshot(memo.id, { items: [{ level: 1, pos: 0, text: "Secret heading" }], collapsed: [] });
+    await expect((async () => {
+      await localDb.transaction("rw", [localDb.memos, localDb.revisions, localDb.drafts], async () => {
+        await putLocalMemo(scope, cipher);
+        throw new Error("forced rollback");
+      });
+    })()).rejects.toThrow("forced rollback");
+    expect((await getLocalMemo(scope, memo.id)).contentMarkdown).toBe(memo.contentMarkdown);
+    expect(await localDb.drafts.get(memo.id)).toBeDefined();
+    expect(readEmergencyDraft(memo.id)).not.toBeNull();
+    expect(readOutlineSnapshot(memo.id)).not.toBeNull();
+    expect((await listLocalMemoRevisions(scope, memo.id)).revisions).toHaveLength(2);
+    api.getMemo = async () => ({ memo: cipher });
+    await createWebRepository(scope).getMemo(memo.id);
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if ((await getLocalMemo(scope, memo.id))?.encrypted) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await localDb.syncMeta.bulkPut([{ scope, key: "cursor", value: "1", updatedAt: memo.updatedAt }, { scope, key: "identity", value: "audit", updatedAt: memo.updatedAt }]);
+    api.syncChanges = async () => ({ changes: [{ entityType: "memo", operation: "upsert", entityId: memo.id, memo: cipher }], cursor: 2, hasMore: false, syncIdentity: "audit" });
+    await syncLocalMirror(scope);
+    expect(await localDb.drafts.get(memo.id)).toBeUndefined();
+    expect(readEmergencyDraft(memo.id)).toBeNull();
+    expect(readOutlineSnapshot(memo.id)).toBeNull();
+    expect((await listLocalMemoRevisions(scope, memo.id)).revisions.map((row) => row.id)).toEqual(["rev-encrypted"]);
+    expect((await listLocalMemoRevisions("other-account", memo.id)).revisions).toHaveLength(1);
+    await localDb.drafts.put({ ...draft, memoId: base.id });
+    await putLocalMemo(scope, base);
+    expect(await localDb.drafts.get(base.id)).toBeDefined();
+  } finally {
+    api.getMemo = originalGetMemo;
+    api.syncChanges = originalChanges;
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
+});
+
+
+test("desktop encryption readiness checks the target memo's native outbox", async () => {
+  const { assertLocalMemoReadyForEncryption } = await import("./e2ee/memo-encryption-guard.ts");
+  const originalWindow = globalThis.window;
+  const calls = [];
+  let items = [{ kind: "memo.create", entityId: "memo-target", status: "conflict" }];
+  globalThis.window = { edgeeverDesktop: { isAvailable: true, sidecarRequest: async (method, params) => {
+    calls.push({ method, params });
+    return { items };
+  } } };
+  try {
+    await expect(assertLocalMemoReadyForEncryption("memo-target", 1)).rejects.toMatchObject({ code: "e2ee_memo_not_synced" });
+    expect(calls).toEqual([{ method: "sync.outbox.list", params: { memoId: "memo-target", includeConflicts: true, limit: 200 } }]);
+    items = [{ kind: "memo.update", entityId: "memo-target", status: "pending" }];
+    await assertLocalMemoReadyForEncryption("memo-target", 1);
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
+});
+
+
+test("encrypted cache cleanup reads revisions for the target memo rather than the whole account", async () => {
+  const { encryptNoteContent } = await import("@edgeever/shared");
+  const scope = "cleanup-read-budget";
+  const memo = await createLocalMemo(scope, { notebookId: "nb-1", title: "Neutral", contentMarkdown: "body" });
+  const revision = { id: "target-revision", memoId: memo.id, revision: 1, title: "Neutral", tags: [], contentMarkdown: "body", contentText: "body", createdAt: memo.createdAt, actor: "user:test" };
+  await putLocalMemoRevisions(scope, [revision, ...Array.from({ length: 200 }, (_, index) => ({
+    ...revision, id: `unrelated-${index}`, memoId: `memo-unrelated-${index}`,
+  }))]);
+  const sealed = await encryptNoteContent({ memoId: memo.id, keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "body" });
+  const originalOpenCursor = IDBIndex.prototype.openCursor;
+  let revisionsRead = 0;
+  IDBIndex.prototype.openCursor = function (...args) {
+    const request = originalOpenCursor.apply(this, args);
+    if (this.objectStore.name === "revisions") request.addEventListener("success", () => {
+      if (request.result) revisionsRead += 1;
+    });
+    return request;
+  };
+  try {
+    await putLocalMemo(scope, { ...memo, contentMarkdown: sealed.markdown });
+    expect(revisionsRead).toBe(1);
+  } finally {
+    IDBIndex.prototype.openCursor = originalOpenCursor;
+  }
+  expect((await listLocalMemoRevisions(scope, memo.id)).revisions).toHaveLength(0);
+  expect(await localDb.revisions.where("scope").equals(scope).count()).toBe(200);
 });

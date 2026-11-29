@@ -223,28 +223,11 @@ export const restoreMemoRevision = async (
   }
   const now = isoNow();
   if (isEncryptedRevision && !currentEncrypted) {
-    const existingResource = await db
-      .prepare(`SELECT id FROM resources WHERE memo_id = ? AND is_deleted = 0 LIMIT 1`)
-      .bind(memoId)
-      .first<{ id: string }>();
-    if (existingResource) {
-      throw new AppError(
-        "encrypted_memo_resources_forbidden",
-        "Remove all images and attachments before restoring an encrypted revision.",
-        409,
-      );
-    }
-    const pendingUpload = await db
-      .prepare(`SELECT id FROM resource_uploads WHERE memo_id = ? AND workspace_id = ? AND expires_at > ? LIMIT 1`)
-      .bind(memoId, workspaceId, now)
-      .first<{ id: string }>();
-    if (pendingUpload) {
-      throw new AppError(
-        "encrypted_memo_resources_forbidden",
-        "Finish or cancel pending uploads before restoring an encrypted revision.",
-        409,
-      );
-    }
+    throw new AppError(
+      "encrypted_memo_conversion_forbidden",
+      "Plaintext notes cannot be converted to encrypted notes by restoring an encrypted revision.",
+      409,
+    );
   }
   const contentJson = isEncryptedRevision ? emptyDoc() : parsedJson;
   const contentText = isEncryptedRevision ? "" : (revision.content_text || docToText(contentJson));
@@ -252,27 +235,8 @@ export const restoreMemoRevision = async (
   const title = normalizeMemoTitle(revision.title);
   const contentHash = await sha256(contentMarkdown + JSON.stringify(contentJson));
   const nextRevision = current.revision + 1;
-  const cleanupStatements = isEncryptedRevision && !currentEncrypted
-    ? [
-        db.prepare(
-          `DELETE FROM memo_revisions
-           WHERE memo_id = ? AND substr(content_markdown, 1, 27) <> '\`\`\`edgeever-encrypted-note' || char(10)`,
-        ).bind(memoId),
-        db.prepare(
-          `DELETE FROM memo_share_slug_claims
-           WHERE workspace_id = ?
-             AND slug IN (
-               SELECT slug FROM memo_shares
-               WHERE workspace_id = ? AND memo_id = ? AND slug IS NOT NULL
-             )`,
-        ).bind(workspaceId, workspaceId, memoId),
-        db.prepare(`DELETE FROM memo_shares WHERE workspace_id = ? AND memo_id = ?`).bind(workspaceId, memoId),
-      ]
-    : [];
-
   await db.batch([
-    ...(isEncryptedRevision && !currentEncrypted ? [] : [createMemoRevisionStatement(db, current, actorLabel, now)]),
-    ...cleanupStatements,
+    createMemoRevisionStatement(db, current, actorLabel, now),
     db.prepare(
       `UPDATE memos
        SET title = ?, excerpt = ?, tags_json = ?, updated_by = ?, updated_at = ?

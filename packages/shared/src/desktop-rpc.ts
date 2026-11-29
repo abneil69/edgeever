@@ -191,7 +191,7 @@ export type DesktopRpcParams = {
   "memo.revision.cache": { revision: import("./types").MemoRevision };
   "sync.status": Record<string, never>;
   "sync.bootstrap.prepare": { reset?: boolean };
-  "sync.outbox.list": { limit?: number; includeConflicts?: boolean };
+  "sync.outbox.list": { limit?: number; includeConflicts?: boolean; memoId?: string };
   "sync.outbox.ack": { id: number; version?: number; remoteMemo?: MemoDetail; remoteNotebook?: Notebook; remoteTemplate?: MemoTemplate };
   "sync.outbox.fail": { id: number; version?: number; error: string; errorCode?: string | null; conflict?: boolean; retryable?: boolean; nextAttemptAt?: string | null };
   "sync.outbox.retry": { id: number; version?: number };

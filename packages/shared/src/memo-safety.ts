@@ -15,10 +15,9 @@ export const isSuspiciousMemoOverwrite = (
   const nextValidEncrypted = isValidEncryptedNoteEnvelope(options?.nextContentMarkdown);
   const nextHasEncryptedFencePrefix = hasEncryptedNoteFencePrefix(options?.nextContentMarkdown);
 
-  // Allow valid plaintext -> encrypted transitions, encrypted envelope updates,
-  // and explicit encrypted -> plaintext decryptions.
+  // Allow encrypted envelope updates and explicit plaintext decryptions.
   if (
-    nextValidEncrypted
+    (currentEncrypted && nextValidEncrypted)
     || (currentEncrypted && !nextHasEncryptedFencePrefix && options?.e2eeTransition === "decrypt")
   ) {
     return false;

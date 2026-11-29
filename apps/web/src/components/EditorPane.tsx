@@ -153,11 +153,7 @@ import {
   emptyDoc,
   getFrontMatterSource,
   getMappedNoteProperties,
-  hasDiagramDocumentMarker,
   hasEncryptedNoteMarker,
-  hasInfographicDocumentMarker,
-  hasPosterDocumentMarker,
-  hasTableDocumentMarker,
   parseNoteProperties,
   splitMarkdownFrontMatter,
   updateNoteProperty,
@@ -192,7 +188,6 @@ import { activeExternalImageHost, uploadImageWithPicGo } from "@/lib/picgo";
 import { compressImageForUpload } from "@/lib/image-compression";
 import { LOCAL_DATABASE_INTERRUPTED_EVENT, localDb, selectNewestLocalDraft, type MemoUpdateSyncPayload } from "@/lib/local-db";
 import { persistEmergencyDraft, readEmergencyDraft, removeEmergencyDraft } from "@/lib/emergency-draft";
-import { removeOutlineSnapshot } from "@/lib/editor-outline-state";
 import { getMemoUpdateQueueId, isMemoUpdateAlreadyApplied, queueMemoUpdate } from "@/lib/sync-queue";
 import {
   getMemoSaveConflictInfoFromQueueItem,
@@ -201,7 +196,7 @@ import { copyResourceToClipboard, copyTextToClipboard } from "@/lib/clipboard";
 import { useNoteProseStylePreference } from "@/lib/note-prose-style-preference";
 import { updateMemoReadingStyle, useMemoReadingStyle } from "@/lib/memo-reading-style";
 import { createClientUuid } from "@/lib/client-id";
-import { deleteLocalMemoRevisions, isLocalMemoId, remapLocalDraftMemoId } from "@/lib/local-mirror";
+import { isLocalMemoId, remapLocalDraftMemoId } from "@/lib/local-mirror";
 import { e2eeSession, isEncryptedMemo, useE2eeSession } from "@/lib/e2ee";
 import {
   advanceAutoBiometricGuard,
@@ -209,7 +204,7 @@ import {
   shouldSuppressAutoBiometric,
 } from "@/lib/e2ee/auto-biometric-guard";
 import { EncryptedNoteLockScreen } from "./e2ee/EncryptedNoteLockScreen";
-import { E2eeSetupDialog, E2eeUnlockDialog, EncryptedPlaintextExportConfirmDialog } from "./e2ee/E2eePassphraseDialogs";
+import { EncryptedPlaintextExportConfirmDialog } from "./e2ee/E2eePassphraseDialogs";
 import { AppConfirmDialog } from "./dialogs/ConfirmDialogs";
 import { shouldAcceptRemoteMemoDetail } from "@/lib/memo-detail-freshness";
 import type { EdgeEverRepository } from "@/lib/repository";
@@ -424,14 +419,12 @@ type EditorPaneProps = {
 type RichEditorPaneProps = EditorPaneProps & {
   isEncryptedNote?: boolean;
   onLockEncryptedNote?: () => void;
-  onRequestEncryptNote?: (snapshot: { title: string; contentMarkdown: string; tags: string[] }) => void;
   onRequestDecryptNote?: (snapshot: { title: string; contentMarkdown: string; tags: string[] }) => void;
   onRequestMobileNativeEdit?: () => void;
 };
 
 export const EditorPane = (props: EditorPaneProps) => {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
   const e2ee = useE2eeSession();
   const readOnly = props.isTrashView || Boolean(props.memo?.isDeleted);
   const encrypted = isEncryptedMemo(props.memo);
@@ -464,11 +457,7 @@ export const EditorPane = (props: EditorPaneProps) => {
   );
 
   const [e2eeNotice, setE2eeNotice] = useState<{ title: string; description: string } | null>(null);
-  const [pendingEncryptSnapshot, setPendingEncryptSnapshot] = useState<{ title: string; contentMarkdown: string; tags: string[] } | null>(null);
-  const [encryptConfirmOpen, setEncryptConfirmOpen] = useState(false);
   const [decryptConfirmSnapshot, setDecryptConfirmSnapshot] = useState<{ title: string; contentMarkdown: string; tags: string[] } | null>(null);
-  const [e2eeSetupOpen, setE2eeSetupOpen] = useState(false);
-  const [e2eeUnlockOpen, setE2eeUnlockOpen] = useState(false);
   const [e2eeConverting, setE2eeConverting] = useState(false);
   const e2eeConvertingRef = useRef(e2eeConverting);
   e2eeConvertingRef.current = e2eeConverting;
@@ -609,48 +598,8 @@ export const EditorPane = (props: EditorPaneProps) => {
     await propsOnSaved(savedMemo);
   }, [encrypted, propsOnSaved]);
 
-  const handleRequestEncryptNote = useCallback(async (snapshot: { title: string; contentMarkdown: string; tags: string[] }) => {
-    const target = props.memo;
-    if (!target || encrypted || readOnly) return;
-    if (props.demoMode) {
-      setE2eeNotice({ title: t("e2ee.encryptNoteAction"), description: t("e2ee.demoUnsupported") });
-      return;
-    }
-    if (
-      hasDiagramDocumentMarker(snapshot.contentMarkdown)
-      || hasTableDocumentMarker(snapshot.contentMarkdown)
-      || hasPosterDocumentMarker(snapshot.contentMarkdown)
-      || hasInfographicDocumentMarker(snapshot.contentMarkdown)
-    ) {
-      setE2eeNotice({ title: t("e2ee.encryptNoteAction"), description: t("e2ee.cannotEncryptStructured") });
-      return;
-    }
-    try {
-      const { resources } = await props.repository.listResources();
-      const hasAttachment = resources.some((resource) => resource.memoId === target.id && !resource.memoDeleted)
-        || /\/api\/v1\/resources\/|edgeever-staged:\/\//.test(snapshot.contentMarkdown);
-      if (hasAttachment) {
-        setE2eeNotice({ title: t("e2ee.encryptNoteAction"), description: t("e2ee.cannotEncryptAttachments") });
-        return;
-      }
-    } catch {
-      // Fall through; server and sidecar still enforce attachment exclusion atomically.
-    }
-    setPendingEncryptSnapshot(snapshot);
-    const session = e2eeSession.getSnapshot();
-    if (!session.configured) {
-      setE2eeSetupOpen(true);
-      return;
-    }
-    if (!session.unlocked) {
-      setE2eeUnlockOpen(true);
-      return;
-    }
-    setEncryptConfirmOpen(true);
-  }, [encrypted, props.demoMode, props.memo, props.repository, readOnly, t]);
-
   // The server has already accepted the conversion at this point, so a failed
-  // local cache update must not be reported as a failed encrypt/decrypt.
+  // local cache update must not be reported as a failed decryption.
   const notifyConvertedMemoSaved = useCallback(async (savedMemo: MemoDetail): Promise<string | null> => {
     try {
       await propsOnSaved(savedMemo);
@@ -659,58 +608,6 @@ export const EditorPane = (props: EditorPaneProps) => {
       return error instanceof Error ? error.message : String(error);
     }
   }, [propsOnSaved]);
-
-  const handleConfirmEncryptNote = useCallback(async () => {
-    const target = props.memo;
-    const snapshot = pendingEncryptSnapshot;
-    if (!target || !snapshot) return;
-    e2eeConvertingRef.current = true;
-    setE2eeConverting(true);
-    try {
-      const sealed = await e2eeSession.encryptMemo(target.id, snapshot.contentMarkdown);
-      const editSession = createLocalEditSession(target);
-      const saved = await props.repository.updateMemo(target, {
-        expectedRevision: target.revision,
-        expectedContentHash: target.contentHash,
-        editSessionId: editSession.id,
-        title: snapshot.title,
-        contentJson: emptyDoc(),
-        contentMarkdown: sealed.markdown,
-        tags: snapshot.tags,
-      });
-      await Promise.all([
-        deleteLocalMemoRevisions(props.localDataScope, target.id).catch(() => undefined),
-        localDb.drafts.delete(target.id).catch(() => undefined),
-      ]);
-      removeEmergencyDraft(target.id);
-      removeOutlineSnapshot(target.id);
-      queryClient.removeQueries({ queryKey: ["memo-revisions", target.id] });
-      rawCipherMemoRef.current = saved.memo;
-      const nextDecrypted = {
-        memoId: saved.memo.id,
-        cipherMarkdown: saved.memo.contentMarkdown,
-        plaintextMarkdown: snapshot.contentMarkdown,
-      };
-      decryptedStateRef.current = nextDecrypted;
-      setDecryptedState(nextDecrypted);
-      const cacheError = await notifyConvertedMemoSaved(saved.memo);
-      setEncryptConfirmOpen(false);
-      setPendingEncryptSnapshot(null);
-      if (cacheError) {
-        setE2eeNotice({ title: t("e2ee.encryptNoteAction"), description: cacheError });
-      }
-    } catch (error) {
-      setEncryptConfirmOpen(false);
-      setPendingEncryptSnapshot(null);
-      setE2eeNotice({
-        title: t("e2ee.encryptNoteAction"),
-        description: error instanceof Error ? error.message : t("e2ee.cannotEncryptAttachments"),
-      });
-    } finally {
-      e2eeConvertingRef.current = false;
-      setE2eeConverting(false);
-    }
-  }, [notifyConvertedMemoSaved, pendingEncryptSnapshot, props, queryClient, t]);
 
   const handleConfirmDecryptNote = useCallback(async () => {
     const target = props.memo;
@@ -790,26 +687,10 @@ export const EditorPane = (props: EditorPaneProps) => {
         onSaved={effectiveOnSaved}
         isEncryptedNote={encrypted}
         onLockEncryptedNote={encrypted ? () => { void e2eeSession.lock("manual"); } : undefined}
-        onRequestEncryptNote={!encrypted && !readOnly && !props.demoMode ? (snapshot) => { void handleRequestEncryptNote(snapshot); } : undefined}
         onRequestDecryptNote={encrypted && !readOnly ? (snapshot) => setDecryptConfirmSnapshot(snapshot) : undefined}
         mobileDefaultEditMemoId={encrypted ? null : props.mobileDefaultEditMemoId}
         onRequestMobileNativeEdit={encrypted ? undefined : requestEdit}
       />
-
-      {encryptConfirmOpen && (
-        <AppConfirmDialog
-          title={t("e2ee.encryptConfirmTitle")}
-          description={t("e2ee.encryptConfirmDescription")}
-          confirmLabel={t("e2ee.encryptConfirmButton")}
-          isWorking={e2eeConverting}
-          tone="danger"
-          onCancel={() => {
-            setEncryptConfirmOpen(false);
-            setPendingEncryptSnapshot(null);
-          }}
-          onConfirm={() => void handleConfirmEncryptNote()}
-        />
-      )}
 
       {decryptConfirmSnapshot && (
         <AppConfirmDialog
@@ -835,26 +716,6 @@ export const EditorPane = (props: EditorPaneProps) => {
         />
       )}
 
-      <E2eeSetupDialog
-        open={e2eeSetupOpen}
-        onOpenChange={(open) => {
-          setE2eeSetupOpen(open);
-          if (!open && !e2eeSession.getSnapshot().unlocked) setPendingEncryptSnapshot(null);
-        }}
-        onConfigured={() => {
-          if (pendingEncryptSnapshot) setEncryptConfirmOpen(true);
-        }}
-      />
-      <E2eeUnlockDialog
-        open={e2eeUnlockOpen}
-        onOpenChange={(open) => {
-          setE2eeUnlockOpen(open);
-          if (!open && !e2eeSession.getSnapshot().unlocked) setPendingEncryptSnapshot(null);
-        }}
-        onUnlocked={() => {
-          if (pendingEncryptSnapshot) setEncryptConfirmOpen(true);
-        }}
-      />
     </>
   );
 };
@@ -911,7 +772,6 @@ const RichEditorPane = ({
   demoMode = false,
   isEncryptedNote = false,
   onLockEncryptedNote,
-  onRequestEncryptNote,
   onRequestDecryptNote,
   onRequestMobileNativeEdit,
 }: RichEditorPaneProps) => {
@@ -3129,6 +2989,10 @@ const RichEditorPane = ({
     memoRef.current = memo;
 
     void (async () => {
+      if (isEncryptedNote) {
+        await localDb.drafts.delete(memo.id);
+        removeEmergencyDraft(memo.id);
+      }
       let [indexedDbDraft, queuedUpdate] = memo.isDeleted || isEncryptedNote
         ? [null, null]
         : await Promise.all([
@@ -5155,20 +5019,6 @@ const RichEditorPane = ({
                   >
                     <KeyRound className="h-4 w-4 text-slate-500" />
                     {t("e2ee.lockNowButton")}
-                  </DropdownMenuItem>
-                )}
-                {!readOnly && !isEncryptedNote && onRequestEncryptNote && !demoMode && (
-                  <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
-                    disabled={isLocalMemoId(memo.id) || saveMutationPending}
-                    onClick={() => onRequestEncryptNote({
-                      title,
-                      contentMarkdown: getCurrentMarkdownForAi(),
-                      tags: parseTagsText(tagsText),
-                    })}
-                  >
-                    <ShieldCheck className="h-4 w-4 text-slate-500" />
-                    {t("e2ee.encryptNoteAction")}
                   </DropdownMenuItem>
                 )}
                 {!readOnly && isEncryptedNote && onRequestDecryptNote && (

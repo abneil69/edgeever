@@ -33,6 +33,7 @@ import { getCachedLocalResourceBytes, removeCachedLocalResourceBytes } from "@/l
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
+import { assertLocalMemoReadyForEncryption } from "./e2ee/memo-encryption-guard";
 import { notebookDeleteIdsFromPayload } from "@/lib/notebook-delete";
 import { acknowledgeNotebookId, hasTemporaryNotebookDependency, notebookRemapTables, repairQueuedNotebookReferences } from "@/lib/notebook-id-remap";
 
@@ -82,6 +83,9 @@ export const queueLocalAction = async (scope: string, kind: LocalActionKind, ent
 };
 
 export const putMemoUpdateQueueItem = async (payload: MemoUpdateSyncPayload, scope?: string) => {
+  if (hasEncryptedNoteMarker(payload.contentMarkdown)) {
+    await assertLocalMemoReadyForEncryption(payload.memoId, payload.expectedRevision);
+  }
   const id = getMemoUpdateQueueId(payload.memoId);
   const now = new Date().toISOString();
   const existing = await localDb.syncQueue.get(id);

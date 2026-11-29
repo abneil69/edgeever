@@ -457,7 +457,6 @@ export const MemoDetailModal = ({
   onDecryptNote,
   onDelete,
   onDeleteResource,
-  onEncryptNote,
   onRichEdit,
   onOpenRevisions,
   onRenameResource,
@@ -494,7 +493,6 @@ export const MemoDetailModal = ({
   onDecryptNote?: (memo: MemoDetail, plaintextMarkdown: string) => void;
   onDelete: (memo: MemoDetail) => void;
   onDeleteResource: (memo: MemoDetail, target: MobileResourceTarget) => Promise<void>;
-  onEncryptNote?: (memo: MemoDetail) => void;
   onRichEdit: (memo: MemoDetail, initialFocus?: "body" | "title") => void;
   onOpenRevisions: (memo: MemoDetail) => void;
   onRenameResource: (memo: MemoDetail, target: MobileResourceTarget, filename: string) => Promise<void>;
@@ -1826,14 +1824,6 @@ export const MemoDetailModal = ({
                     icon={<LockKeyhole color="#b45309" size={18} />}
                     label={e2eeCopy.lockNowButton}
                     onPress={() => closeActionsAndRun(() => void mobileE2eeSession.lock("manual"))}
-                  />
-                ) : null}
-                {!memo.isDeleted && !isEncryptedNote && !locksRichTextEdit && onEncryptNote ? (
-                  <DetailActionSheetItem
-                    disabled={!canCopyMemoId || isSaving}
-                    icon={<LockKeyhole color="#0f172a" size={18} />}
-                    label={e2eeCopy.encryptNoteAction}
-                    onPress={() => closeActionsAndRun(() => onEncryptNote(memo))}
                   />
                 ) : null}
                 {!memo.isDeleted && isEncryptedNote && e2ee.unlocked && effectiveMemo && onDecryptNote ? (

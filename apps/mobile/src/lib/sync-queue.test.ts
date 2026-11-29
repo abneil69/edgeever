@@ -1,6 +1,6 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { ApiRequestError } from "@edgeever/client";
-import type { MemoDetail } from "@edgeever/shared";
+import { encryptNoteContent, type MemoDetail } from "@edgeever/shared";
 
 const storage = new Map<string, string>();
 
@@ -354,4 +354,19 @@ const createMemo = (overrides: Partial<MemoDetail> = {}): MemoDetail => ({
   mergeSourceCount: 0,
   mergedIntoMemoId: null,
   ...overrides,
+});
+
+
+test("refuses encrypted updates for temporary or pending-create notes without mutating the queue", async () => {
+  for (const [id, revision, pendingCreate] of [["local:guard", 2, false], ["local_guard", 2, false], ["memo_local_guard", 2, false], ["memo-zero", 0, false], ["memo-pending", 2, true]] as const) {
+    const scope = `guard-${id}`;
+    if (pendingCreate) await queueMobileMemoCreate(scope, { memoId: id, title: "Plain", contentMarkdown: "secret", notebookId: "nb", tags: [], createdAt: new Date().toISOString() });
+    const sealed = await encryptNoteContent({ memoId: id, keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "secret" });
+    const before = await listMobileSyncQueueItems(scope);
+    await expect(queueMobileMemoUpdate(scope, { ...basePayload, memoId: id, expectedRevision: revision, contentMarkdown: sealed.markdown })).rejects.toMatchObject({ code: "e2ee_memo_not_synced" });
+    expect(await listMobileSyncQueueItems(scope)).toEqual(before);
+  }
+  const sealed = await encryptNoteContent({ memoId: "memo-ready", keyId: "ek_guard12345678", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "secret" });
+  await queueMobileMemoUpdate("ready", { ...basePayload, memoId: "memo-ready", contentMarkdown: sealed.markdown });
+  expect((await listMobileSyncQueueItems("ready"))[0].payload.contentMarkdown).toBe(sealed.markdown);
 });

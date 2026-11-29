@@ -18,6 +18,32 @@ export const WORKSPACE_E2EE_WRAPPED_KEY_BYTES =
 export const WORKSPACE_E2EE_MAX_CIPHERTEXT_BYTES = 16 * 1024 * 1024;
 export const WORKSPACE_E2EE_KEY_ID_PATTERN = /^ek_[A-Za-z0-9_-]{8,80}$/;
 
+export const assertMemoReadyForEncryption = (
+  memoId: string,
+  revision: number,
+  hasPendingCreate = false,
+): void => {
+  if (
+    memoId.startsWith("local_")
+    || memoId.startsWith("memo_local")
+    || memoId.startsWith("local:")
+    || revision <= 0
+    || hasPendingCreate
+  ) {
+    throw Object.assign(new Error("Wait for this note to finish syncing before encrypting it."), {
+      code: "e2ee_memo_not_synced",
+    });
+  }
+};
+
+export const assertMemoEncryptionTransition = (currentMarkdown: string, nextMarkdown: string): void => {
+  if (!hasEncryptedNoteMarker(currentMarkdown) && hasEncryptedNoteMarker(nextMarkdown)) {
+    throw Object.assign(new Error("Plaintext notes cannot be converted to encrypted notes. Create a new encrypted note instead."), {
+      code: "encrypted_memo_conversion_forbidden",
+    });
+  }
+};
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 

@@ -4,6 +4,7 @@ import { globSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
+import { createEdgeEverClient } from "../../../packages/client/src/index.ts";
 import {
   createPosterDocument,
   decryptNoteContent,
@@ -336,7 +337,7 @@ describe("E2EE workspace keyring API", () => {
 });
 
 describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
-  test("validates envelopes, isolates FTS5 to title/tags, and wipes revisions and shares on plaintext->encrypted", async () => {
+  test("rejects plaintext conversion without changing history or shares, seals new notes, and isolates encrypted FTS5", async () => {
     const f = setupFixture();
     const actor = { actorType: "user", actorId: "usr_owner" };
 
@@ -415,84 +416,71 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
     });
     expect(slugRes.status).toBe(200);
 
-    // Convert plaintext note to encrypted note AND change title simultaneously (tests isSuspiciousMemoOverwrite bypass).
+    // Existing plaintext cannot be encrypted, and refusal preserves content, history and sharing.
     const encrypted = await makeValidEnvelope(plainMemo.id, "Sensitive encrypted payload");
     const convertResult = await updateMemoRecord(
-      f.db,
-      WORKSPACE_ID,
-      plainMemo.id,
-      {
-        title: "Locked Vault Entry",
-        contentMarkdown: encrypted.markdown,
-      },
-      actor,
-      "user:usr_owner",
+      f.db, WORKSPACE_ID, plainMemo.id,
+      { title: "Locked Vault Entry", contentMarkdown: encrypted.markdown }, actor, "user:usr_owner",
     );
-    expect("memo" in convertResult).toBe(true);
-    expect(convertResult.memo.encrypted).toBe(true);
-    expect(convertResult.memo.excerpt).toBe("");
-    expect(convertResult.memo.contentText).toBe("");
-    expect(convertResult.memo.contentJson).toEqual(emptyDoc());
+    expect(convertResult).toMatchObject({ error: "encrypted_memo_conversion_forbidden", status: 409 });
+    expect((await getMemoDetail(f.db, WORKSPACE_ID, plainMemo.id)).contentMarkdown).toBe(updatedPlain.memo.contentMarkdown);
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_revisions WHERE memo_id = ?").get(plainMemo.id).count).toBe(1);
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_shares WHERE memo_id = ?").get(plainMemo.id).count).toBe(1);
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_share_slug_claims WHERE slug = 'tax-plan-2026'").get().count).toBe(1);
+    expect((await f.req(`/api/public/shares/${share.token}`)).status).toBe(200);
+    expect((await f.req("/api/public/shares/tax-plan-2026")).status).toBe(200);
 
-    // All old plaintext revisions MUST be physically wiped.
-    const revsAfter = f.sqlite
-      .prepare("SELECT COUNT(*) AS count FROM memo_revisions WHERE memo_id = ?")
-      .get(plainMemo.id);
-    expect(revsAfter.count).toBe(0);
+    // A pristine online placeholder can be sealed once with its authoritative id.
+    const encryptedMemo = await createMemoRecord(
+      f.db, WORKSPACE_ID,
+      { notebookId: NOTEBOOK_ID, title: "New Vault", contentMarkdown: "", contentJson: emptyDoc(), tags: ["secretvault"] },
+      actor, "user:usr_owner",
+    );
+    const initial = await makeValidEnvelope(encryptedMemo.id, "Sensitive encrypted payload");
+    const sealed = await updateMemoRecord(
+      f.db, WORKSPACE_ID, encryptedMemo.id,
+      { title: "Locked Vault Entry", contentMarkdown: initial.markdown }, actor, "user:usr_owner",
+    );
+    expect(sealed.memo.encrypted).toBe(true);
+    expect(sealed.memo.excerpt).toBe("");
+    expect(sealed.memo.contentText).toBe("");
+    expect(sealed.memo.contentJson).toEqual(emptyDoc());
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_revisions WHERE memo_id = ?").get(encryptedMemo.id).count).toBe(0);
 
-    // Public share and slug claim MUST be physically wiped.
-    const sharesAfter = f.sqlite
-      .prepare("SELECT COUNT(*) AS count FROM memo_shares WHERE memo_id = ?")
-      .get(plainMemo.id);
-    expect(sharesAfter.count).toBe(0);
-    const slugClaimsAfter = f.sqlite
-      .prepare("SELECT COUNT(*) AS count FROM memo_share_slug_claims WHERE slug = 'tax-plan-2026'")
-      .get();
-    expect(slugClaimsAfter.count).toBe(0);
-    expect((await f.req(`/api/public/shares/${share.token}`)).status).toBe(404);
-    expect((await f.req("/api/public/shares/tax-plan-2026")).status).toBe(404);
-
-    // List summary flags encrypted: true and keeps excerpt empty.
     const listed = await listMemos(f.db, { workspaceId: WORKSPACE_ID });
-    expect(listed.memos).toHaveLength(1);
-    expect(listed.memos[0].encrypted).toBe(true);
-    expect(listed.memos[0].excerpt).toBe("");
-
-    // FTS5 search matches title and tags, NEVER body plaintext or ciphertext fields.
+    expect(listed.memos).toHaveLength(2);
+    expect(listed.memos.find((memo) => memo.id === encryptedMemo.id)).toMatchObject({ encrypted: true, excerpt: "" });
     const byTitle = await listMemos(f.db, { workspaceId: WORKSPACE_ID, query: "Locked Vault" });
-    expect(byTitle.memos.map((m) => m.id)).toEqual([plainMemo.id]);
-
-    const byTag = await searchMemoSummaries(f.db, { workspaceId: WORKSPACE_ID, query: "finance", limit: 10 });
-    expect(byTag.map((m) => m.id)).toEqual([plainMemo.id]);
+    expect(byTitle.memos.map((memo) => memo.id)).toEqual([encryptedMemo.id]);
+    const byTag = await searchMemoSummaries(f.db, { workspaceId: WORKSPACE_ID, query: "secretvault", limit: 10 });
+    expect(byTag.map((memo) => memo.id)).toEqual([encryptedMemo.id]);
     expect(byTag[0].encrypted).toBe(true);
     expect(byTag[0].excerpt).toBe("");
     expect(byTag[0].snippet).toBeUndefined();
-
     const byOldPlaintext = await listMemos(f.db, { workspaceId: WORKSPACE_ID, query: "TopSecretKeywordInBody" });
-    expect(byOldPlaintext.memos).toHaveLength(0);
-
+    expect(byOldPlaintext.memos.map((memo) => memo.id)).toEqual([plainMemo.id]);
     const byCiphertextMarker = await listMemos(f.db, { workspaceId: WORKSPACE_ID, query: "A256GCM" });
     expect(byCiphertextMarker.memos).toHaveLength(0);
 
     // Subsequent encrypted edit generates a ciphertext revision snapshot, and restoring it keeps excerpt/content_text empty.
-    const encryptedV2 = await makeValidEnvelope(plainMemo.id, "Updated encrypted payload");
+    const encryptedV2 = await makeValidEnvelope(encryptedMemo.id, "Updated encrypted payload");
     const editEncrypted = await updateMemoRecord(
       f.db,
       WORKSPACE_ID,
-      plainMemo.id,
+      encryptedMemo.id,
       { contentMarkdown: encryptedV2.markdown },
       actor,
       "user:usr_owner",
     );
     expect("memo" in editEncrypted).toBe(true);
-    const encRevs = await listMemoRevisions(f.db, WORKSPACE_ID, plainMemo.id, 50, getMemoDetail);
+    const encRevs = await listMemoRevisions(f.db, WORKSPACE_ID, encryptedMemo.id, 50, getMemoDetail);
     expect(encRevs).toHaveLength(1);
     expect(encRevs[0].contentText).toBe("");
 
     const restored = await restoreMemoRevision(
       f.db,
       WORKSPACE_ID,
-      plainMemo.id,
+      encryptedMemo.id,
       encRevs[0].id,
       actor,
       "user:usr_owner",
@@ -506,7 +494,7 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
     const badUpdate = await updateMemoRecord(
       f.db,
       WORKSPACE_ID,
-      plainMemo.id,
+      encryptedMemo.id,
       { contentMarkdown: "```edgeever-encrypted-note\nnot-json\n```" },
       actor,
       "user:usr_owner",
@@ -516,7 +504,7 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
 
     // Server-side duplicate and merge reject encrypted memos.
     await expect(
-      duplicateMemoRecord(f.contextFor(), plainMemo.id, {}, actor, "user:usr_owner"),
+      duplicateMemoRecord(f.contextFor(), encryptedMemo.id, {}, actor, "user:usr_owner"),
     ).rejects.toMatchObject({ code: "encrypted_memo_duplicate_forbidden", status: 409 });
 
     const otherPlain = await createMemoRecord(
@@ -527,7 +515,7 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
       "user:usr_owner",
     );
     await expect(
-      mergeMemosRecord(f.db, WORKSPACE_ID, { memoIds: [plainMemo.id, otherPlain.id] }, actor, "user:usr_owner"),
+      mergeMemosRecord(f.db, WORKSPACE_ID, { memoIds: [encryptedMemo.id, otherPlain.id] }, actor, "user:usr_owner"),
     ).rejects.toMatchObject({ code: "encrypted_memo_merge_forbidden", status: 409 });
   });
 
@@ -562,7 +550,7 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
       actor,
       "user:usr_owner",
     );
-    expect(blockedEncrypt.error).toBe("encrypted_memo_resources_forbidden");
+    expect(blockedEncrypt.error).toBe("encrypted_memo_conversion_forbidden");
     expect(blockedEncrypt.status).toBe(409);
 
     // 2. Structured note (poster) cannot be converted to encrypted.
@@ -586,14 +574,14 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
       actor,
       "user:usr_owner",
     );
-    expect(blockedPoster.error).toBe("encrypted_memo_structured_forbidden");
+    expect(blockedPoster.error).toBe("encrypted_memo_conversion_forbidden");
     expect(blockedPoster.status).toBe(409);
 
     // 3. Encrypted memo rejects resource uploads (legacy & multipart) and public share creation.
     const encMemo = await createMemoRecord(
       f.db,
       WORKSPACE_ID,
-      { notebookId: NOTEBOOK_ID, title: "Encrypted Note", contentMarkdown: "temp" },
+      { notebookId: NOTEBOOK_ID, title: "Encrypted Note", contentMarkdown: "" },
       actor,
       "user:usr_owner",
     );
@@ -729,7 +717,7 @@ describe("E2EE memo lifecycle, FTS5 isolation, and trace cleanup", () => {
       actor,
       "user:usr_owner",
     );
-    expect(blockedByUpload.error).toBe("encrypted_memo_resources_forbidden");
+    expect(blockedByUpload.error).toBe("encrypted_memo_conversion_forbidden");
     expect(blockedByUpload.status).toBe(409);
   });
 });
@@ -749,7 +737,7 @@ describe("E2EE public notebook site, Companion, and MCP isolation", () => {
     const encMemo = await createMemoRecord(
       f.db,
       WORKSPACE_ID,
-      { notebookId: NOTEBOOK_ID, title: "Secret Journal", contentMarkdown: "temp" },
+      { notebookId: NOTEBOOK_ID, title: "Secret Journal", contentMarkdown: "" },
       actor,
       "user:usr_owner",
     );
@@ -838,7 +826,7 @@ describe("E2EE public notebook site, Companion, and MCP isolation", () => {
       {
         notebookId: NOTEBOOK_ID,
         title: "Project Secrets",
-        contentMarkdown: "temp",
+        contentMarkdown: "",
         createdAt: "2026-11-26T02:00:00.000Z",
         updatedAt: "2026-11-26T02:00:00.000Z",
       },
@@ -956,7 +944,7 @@ describe("E2EE public notebook site, Companion, and MCP isolation", () => {
 });
 
 describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/restore", () => {
-  test("restoring a decrypted note back to an older encrypted revision wipes intermediate plaintext snapshots and shares", async () => {
+  test("decrypted notes cannot regain encryption through history, while explicit revision decryption remains available", async () => {
     const f = setupFixture();
     const actor = { actorType: "user", actorId: "usr_owner" };
 
@@ -964,7 +952,7 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
     const memo = await createMemoRecord(
       f.db,
       WORKSPACE_ID,
-      { notebookId: NOTEBOOK_ID, title: "Toggle Note", contentMarkdown: "initial" },
+      { notebookId: NOTEBOOK_ID, title: "Toggle Note", contentMarkdown: "" },
       actor,
       "user:usr_owner",
     );
@@ -1030,31 +1018,26 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
     const encryptedRevision = revsBeforeRestore.find((r) => hasEncryptedNoteMarker(r.contentMarkdown));
     expect(encryptedRevision).toBeDefined();
 
-    // 4. Restore back to the encrypted revision.
-    const restored = await restoreMemoRevision(
-      f.db,
-      WORKSPACE_ID,
-      memo.id,
-      encryptedRevision.id,
-      actor,
-      "user:usr_owner",
-      { getMemoDetail, getMemoDetailRow },
-    );
-    expect(restored.encrypted).toBe(true);
-    expect(restored.excerpt).toBe("");
-    expect(restored.contentText).toBe("");
+    // Encrypted history cannot turn a decrypted note back into an encrypted one.
+    const beforeRestore = await getMemoDetail(f.db, WORKSPACE_ID, memo.id);
+    await expect(restoreMemoRevision(
+      f.db, WORKSPACE_ID, memo.id, encryptedRevision.id, actor, "user:usr_owner", { getMemoDetail, getMemoDetailRow },
+    )).rejects.toMatchObject({ code: "encrypted_memo_conversion_forbidden", status: 409 });
+    expect(await getMemoDetail(f.db, WORKSPACE_ID, memo.id)).toEqual(beforeRestore);
+    expect((await listMemoRevisions(f.db, WORKSPACE_ID, memo.id, 50, getMemoDetail)).length).toBe(2);
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_shares WHERE memo_id = ?").get(memo.id).count).toBe(1);
+    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_share_slug_claims WHERE slug = 'temp-plain-slug'").get().count).toBe(1);
 
-    // All plaintext snapshots must be physically removed; only the encrypted snapshot remains.
-    const remainingRevs = f.sqlite
-      .prepare("SELECT content_markdown FROM memo_revisions WHERE memo_id = ?")
-      .all(memo.id);
-    expect(remainingRevs.length).toBe(1);
-    expect(remainingRevs[0].content_markdown).toContain("```edgeever-encrypted-note");
-    expect(remainingRevs.some((r) => r.content_markdown.includes("PlainSecret"))).toBe(false);
+    // Clearing a decrypted note never makes it an initial blank placeholder again.
+    const cleared = await updateMemoRecord(f.db, WORKSPACE_ID, memo.id, { contentMarkdown: "", allowDestructiveOverwrite: true }, actor, "user:usr_owner");
+    expect(cleared.memo.contentMarkdown).toBe("");
+    expect(await updateMemoRecord(f.db, WORKSPACE_ID, memo.id, { contentMarkdown: encV1.markdown }, actor, "user:usr_owner"))
+      .toMatchObject({ error: "encrypted_memo_conversion_forbidden", status: 409 });
 
-    // Shares and slug claims must be removed as well.
-    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_shares WHERE memo_id = ?").get(memo.id).count).toBe(0);
-    expect(f.sqlite.prepare("SELECT COUNT(*) AS count FROM memo_share_slug_claims WHERE slug = 'temp-plain-slug'").get().count).toBe(0);
+    const legacyMemo = await createMemoRecord(f.db, WORKSPACE_ID,
+      { notebookId: NOTEBOOK_ID, title: "Legacy encrypted note", contentMarkdown: "" }, actor, "user:usr_owner");
+    const legacyCipher = await makeValidEnvelope(legacyMemo.id, "Legacy encrypted body");
+    expect((await updateMemoRecord(f.db, WORKSPACE_ID, legacyMemo.id, { contentMarkdown: legacyCipher.markdown }, actor, "user:usr_owner")).memo.encrypted).toBe(true);
 
     // 5. Restoring a plaintext revision onto an encrypted note requires explicit e2eeTransition: "decrypt".
     f.sqlite
@@ -1062,12 +1045,12 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
         `INSERT INTO memo_revisions (id, memo_id, revision, title, content_json, content_markdown, content_hash, created_by, created_at, tags_json, content_text)
          VALUES ('rev_legacy_plain', ?, 0, 'Toggle Note', '{"type":"doc","content":[{"type":"paragraph"}]}', 'Legacy plaintext revision', 'hash_legacy', 'user:usr_owner', '2026-11-26T00:00:00.000Z', '[]', 'Legacy plaintext revision')`,
       )
-      .run(memo.id);
+      .run(legacyMemo.id);
     await expect(
       restoreMemoRevision(
         f.db,
         WORKSPACE_ID,
-        memo.id,
+        legacyMemo.id,
         "rev_legacy_plain",
         actor,
         "user:usr_owner",
@@ -1078,7 +1061,7 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
     const explicitRestoredPlain = await restoreMemoRevision(
       f.db,
       WORKSPACE_ID,
-      memo.id,
+      legacyMemo.id,
       "rev_legacy_plain",
       actor,
       "user:usr_owner",
@@ -1116,7 +1099,7 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
     const secretMemoDraft = await createMemoRecord(
       source.db,
       "ws_source",
-      { notebookId: "nb_source", title: "Portable Secret", contentMarkdown: "temp", tags: ["backup", "e2ee"] },
+      { notebookId: "nb_source", title: "Portable Secret", contentMarkdown: "", tags: ["backup", "e2ee"] },
       actor,
       "user:usr_owner",
     );
@@ -1521,4 +1504,191 @@ describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/re
       .map((row) => JSON.parse(row.metadata_json).mode);
     expect(restoreAudits).toEqual(["insert", "upgrade"]);
   });
+});
+
+
+test("restore rejects an encrypted note with plaintext history before writing any note in the batch", async () => {
+  const f = setupFixture();
+  const now = "2026-11-29T00:00:00.000Z";
+  const sealed = await makeValidEnvelope("memo_restore_cipher", "Encrypted current body");
+  const encryptedHistory = await makeValidEnvelope("memo_restore_cipher", "Encrypted history body");
+  const plainMemo = {
+    id: "memo_restore_plain", notebookId: NOTEBOOK_ID, title: "Ordinary", excerpt: "Ordinary body",
+    tags: [], isPinned: false, isArchived: false, isDeleted: false, revision: 2,
+    createdAt: now, updatedAt: now, deletedAt: null, contentJson: emptyDoc(),
+    contentMarkdown: "Ordinary body", contentText: "Ordinary body", contentHash: "plain-hash",
+    sourceMemoIds: [], mergeSourceCount: 0, mergedIntoMemoId: null,
+  };
+  const cipherMemo = { ...plainMemo, id: "memo_restore_cipher", contentMarkdown: sealed.markdown, encrypted: true };
+  const history = {
+    id: "rev_restore_plain", memoId: cipherMemo.id, revision: 1, title: "Previous", tags: [],
+    contentJson: emptyDoc(), contentMarkdown: "RESTORE_PLAINTEXT_HISTORY", contentText: "RESTORE_PLAINTEXT_HISTORY",
+    contentHash: "history-hash", createdBy: "usr_owner", createdAt: now,
+  };
+  const restore = (memos) => f.req("/api/v1/restores/json/memos", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ memos }),
+  });
+  const response = await restore([
+    { memo: plainMemo, resources: [], revisions: [] },
+    { memo: cipherMemo, resources: [], revisions: [history] },
+  ]);
+  expect(response.status).toBe(400);
+  expect((await response.json()).error.code).toBe("encrypted_memo_plaintext_revision_forbidden");
+  expect(f.sqlite.query("SELECT COUNT(*) AS count FROM memos WHERE id IN (?, ?)").get(plainMemo.id, cipherMemo.id).count).toBe(0);
+  expect(f.sqlite.query("SELECT COUNT(*) AS count FROM memo_revisions").get().count).toBe(0);
+
+  const valid = await restore([
+    { memo: cipherMemo, resources: [], revisions: [{ ...history, contentMarkdown: encryptedHistory.markdown }] },
+    { memo: plainMemo, resources: [], revisions: [{ ...history, id: "rev_ordinary", memoId: plainMemo.id }] },
+  ]);
+  expect(valid.status).toBe(200);
+  const stored = f.sqlite.query("SELECT content_markdown, content_text, content_json FROM memo_revisions WHERE memo_id = ?").get(cipherMemo.id);
+  expect(stored.content_markdown).toBe(encryptedHistory.markdown);
+  expect(stored.content_text).toBe("");
+  expect(JSON.parse(stored.content_json)).toEqual(emptyDoc());
+  expect(f.sqlite.query("SELECT content_markdown FROM memo_revisions WHERE memo_id = ?").get(plainMemo.id).content_markdown).toBe(history.contentMarkdown);
+});
+
+
+test("only untouched blank placeholders can be initially sealed through the API", async () => {
+  const actor = { actorType: "user", actorId: "usr_owner" };
+  for (const kind of ["body", "edited-empty", "history", "attachment", "upload", "expired-upload", "share", "rich-json"]) {
+    const f = setupFixture();
+    const memo = await createMemoRecord(f.db, WORKSPACE_ID, {
+      notebookId: NOTEBOOK_ID, title: kind, contentMarkdown: kind === "body" ? "Original plaintext" : "",
+      contentJson: kind === "rich-json"
+        ? { type: "doc", content: [{ type: "image", attrs: { src: "https://example.test/private.png" } }] }
+        : emptyDoc(),
+    }, actor, "user:usr_owner");
+    if (kind === "edited-empty") await updateMemoRecord(f.db, WORKSPACE_ID, memo.id, { title: "Already edited" }, actor, "user:usr_owner");
+    if (kind === "history") f.sqlite.prepare(
+      `INSERT INTO memo_revisions (id, memo_id, revision, title, content_json, content_markdown, content_hash, created_by, created_at, tags_json, content_text)
+       VALUES ('old-history', ?, 0, 'Old', '{}', 'Previous plaintext', 'hash', 'user:usr_owner', '2026-11-29T00:00:00.000Z', '[]', 'Previous plaintext')`,
+    ).run(memo.id);
+    if (kind === "attachment") await createImageResource(f.contextFor(), {
+      memoId: memo.id, filename: "photo.png", mimeType: "image/png",
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), actor, source: "upload",
+    });
+    if (kind === "upload" || kind === "expired-upload") {
+      await initiateResourceUpload(f.contextFor(), { memoId: memo.id, filename: "file.bin", mimeType: "application/octet-stream", byteSize: 2048 });
+      if (kind === "expired-upload") f.sqlite.prepare("UPDATE resource_uploads SET expires_at = '2000-01-01T00:00:00.000Z' WHERE memo_id = ?").run(memo.id);
+    }
+    if (kind === "share") expect((await f.req(`/api/v1/memos/${memo.id}/share`, { method: "POST" })).status).toBe(201);
+    const current = await getMemoDetail(f.db, WORKSPACE_ID, memo.id);
+    const relatedRows = () => Object.fromEntries(["memo_revisions", "resources", "resource_uploads", "memo_shares"].map((table) => [
+      table, f.sqlite.query(`SELECT * FROM ${table} WHERE memo_id = ? ORDER BY id`).all(memo.id),
+    ]));
+    const before = relatedRows();
+    const sessionResponse = await f.req(`/api/v1/memos/${memo.id}/edit-sessions`, { method: "POST" });
+    const { editSession } = await sessionResponse.json();
+    const sealed = await makeValidEnvelope(memo.id);
+    const response = await f.req(`/api/v1/memos/${memo.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contentMarkdown: sealed.markdown, contentJson: emptyDoc(),
+        expectedRevision: current.revision, expectedContentHash: current.contentHash, editSessionId: editSession.id }),
+    });
+    expect({ kind, status: response.status, code: (await response.json()).error?.code })
+      .toEqual({ kind, status: 409, code: "encrypted_memo_conversion_forbidden" });
+    expect(await getMemoDetail(f.db, WORKSPACE_ID, memo.id)).toEqual(current);
+    expect(relatedRows()).toEqual(before);
+  }
+});
+
+
+test("Web and Desktop online creation helpers seal a blank server id, support encrypted edits and one-way decryption", async () => {
+  const fake = await import("fake-indexeddb");
+  globalThis.indexedDB = fake.indexedDB;
+  globalThis.IDBKeyRange = fake.IDBKeyRange;
+  const originalWindow = globalThis.window;
+  globalThis.window = { location: { hostname: "localhost", href: "http://edgeever.test/" }, dispatchEvent: () => {} };
+  const { api } = await import("../../web/src/lib/api.ts");
+  const { localDb } = await import("../../web/src/lib/local-db.ts");
+  const { clearLocalScope } = await import("../../web/src/lib/local-mirror.ts");
+  const { createEncryptedMemoOnline, e2eeSession } = await import("../../web/src/lib/e2ee/index.ts");
+  const originalApi = { createMemo: api.createMemo, createMemoEditSession: api.createMemoEditSession, updateMemo: api.updateMemo };
+  try {
+    for (const platform of ["web", "desktop"]) {
+      const f = setupFixture();
+      const scope = `new-encrypted-helper-${platform}`;
+      const creates = [];
+      const client = createEdgeEverClient({
+        baseUrl: "http://edgeever.test",
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          if (request.method === "POST" && new URL(request.url).pathname === "/api/v1/memos") creates.push(await request.clone().json());
+          return f.app.fetch(request, f.env);
+        },
+      });
+      api.createMemo = client.createMemo;
+      api.createMemoEditSession = client.createMemoEditSession;
+      api.updateMemo = client.updateMemo;
+      const applied = [];
+      window.edgeeverDesktop = platform === "desktop" ? {
+        isAvailable: true,
+        sidecarRequest: async (method, params) => { applied.push({ method, params }); return { ok: true }; },
+      } : undefined;
+      e2eeSession.setScope(scope);
+      await e2eeSession.initializePassphrase("new-note-passphrase", client.putE2eeKeyring);
+      let { memo } = await createEncryptedMemoOnline({ scope, notebookId: NOTEBOOK_ID });
+      expect(creates).toEqual([{ notebookId: NOTEBOOK_ID, title: "", contentJson: emptyDoc(), contentMarkdown: "", tags: [] }]);
+      expect(memo.revision).toBe(1);
+      expect((await e2eeSession.decryptMemo(memo.id, memo.contentMarkdown)).plaintextMarkdown).toBe("");
+      expect(f.sqlite.query("SELECT COUNT(*) AS count FROM memo_revisions WHERE memo_id = ?").get(memo.id).count).toBe(0);
+      if (platform === "web") expect((await localDb.memos.get([scope, memo.id])).contentMarkdown).toBe(memo.contentMarkdown);
+      else expect(applied).toMatchObject([{ method: "sync.apply", params: { changes: [{ memo: { id: memo.id, encrypted: true } }] } }]);
+      for (const body of ["Encrypted edit 1", "Encrypted edit 2"]) {
+        const sealed = await e2eeSession.encryptMemo(memo.id, body);
+        const { editSession } = await client.createMemoEditSession(memo.id);
+        ({ memo } = await client.updateMemo(memo.id, {
+          contentMarkdown: sealed.markdown, contentJson: emptyDoc(), expectedRevision: memo.revision,
+          expectedContentHash: memo.contentHash, editSessionId: editSession.id,
+        }));
+        expect(memo.encrypted).toBe(true);
+        expect(memo.contentText).toBe("");
+      }
+      await e2eeSession.lock("manual");
+      await expect(e2eeSession.decryptMemo(memo.id, memo.contentMarkdown)).rejects.toThrow("locked");
+      await e2eeSession.unlockWithPassphrase("new-note-passphrase");
+      const plaintext = (await e2eeSession.decryptMemo(memo.id, memo.contentMarkdown)).plaintextMarkdown;
+      expect(plaintext).toBe("Encrypted edit 2");
+      const cipher = memo.contentMarkdown;
+      const { editSession } = await client.createMemoEditSession(memo.id);
+      const decrypted = await client.updateMemo(memo.id, {
+        contentMarkdown: plaintext, e2eeTransition: "decrypt", expectedRevision: memo.revision,
+        expectedContentHash: memo.contentHash, editSessionId: editSession.id,
+      });
+      expect(decrypted.memo.encrypted).toBeFalsy();
+      expect(decrypted.memo.contentMarkdown).toBe(plaintext);
+      const nextSession = await client.createMemoEditSession(memo.id);
+      await expect(client.updateMemo(memo.id, {
+        contentMarkdown: cipher, expectedRevision: decrypted.memo.revision,
+        expectedContentHash: decrypted.memo.contentHash, editSessionId: nextSession.editSession.id,
+      })).rejects.toMatchObject({ status: 409, code: "encrypted_memo_conversion_forbidden" });
+      await e2eeSession.lock("logout");
+      await clearLocalScope(scope);
+    }
+  } finally {
+    Object.assign(api, originalApi);
+    await e2eeSession.lock("logout");
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
+});
+
+
+test("encrypted backup restore cannot convert an existing plaintext note and leaves the whole batch unchanged", async () => {
+  const f = setupFixture();
+  const actor = { actorType: "user", actorId: "usr_owner" };
+  const plain = await createMemoRecord(f.db, WORKSPACE_ID, { notebookId: NOTEBOOK_ID, contentMarkdown: "Existing plain body" }, actor, "user:usr_owner");
+  const sealed = await makeValidEnvelope(plain.id, "Archived encrypted body");
+  const encryptedBackup = { ...plain, contentMarkdown: sealed.markdown, encrypted: true, contentText: "", excerpt: "", contentJson: emptyDoc() };
+  const other = { ...plain, id: "memo-new-before-blocked-restore" };
+  const response = await f.req("/api/v1/restores/json/memos", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ memos: [ { memo: other, resources: [], revisions: [] }, { memo: encryptedBackup, resources: [], revisions: [] } ] }),
+  });
+  expect(response.status).toBe(409);
+  expect((await response.json()).error.code).toBe("encrypted_memo_conversion_forbidden");
+  expect(await getMemoDetail(f.db, WORKSPACE_ID, plain.id)).toEqual(plain);
+  expect(await getMemoDetail(f.db, WORKSPACE_ID, other.id)).toBeNull();
 });

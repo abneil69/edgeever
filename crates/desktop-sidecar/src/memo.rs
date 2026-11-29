@@ -728,6 +728,18 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
         );
     }
     let e2ee_transition = params.get("e2eeTransition").and_then(Value::as_str);
+    if is_encrypted {
+        let pending_create: bool = database
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _edgeever_sidecar_outbox WHERE entity_id = ?1 AND kind = 'memo.create')",
+                [&memo_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if memo_id.starts_with("memo_local") || pending_create {
+            return Err("e2ee_memo_not_synced: Wait for this note to finish syncing before encrypting it.".to_owned());
+        }
+    }
     let content_json = if is_encrypted {
         empty_doc_json()
     } else {
@@ -812,21 +824,9 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
         );
     }
     if !was_encrypted && is_encrypted {
-        let active_resources: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM resources WHERE memo_id = ?1 AND is_deleted = 0",
-                [&memo_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if active_resources > 0 {
-            return Err("Notes with images or attachments cannot be encrypted yet.".to_owned());
-        }
-        tx.execute("DELETE FROM memo_revisions WHERE memo_id = ?1", [&memo_id])
-            .map_err(|e| e.to_string())?;
-    } else {
-        insert_revision(&tx, &previous, "desktop")?;
+        return Err("encrypted_memo_conversion_forbidden: Plaintext notes cannot be converted to encrypted notes. Create a new encrypted note instead.".to_owned());
     }
+    insert_revision(&tx, &previous, "desktop")?;
     let changed = tx.execute("UPDATE memos SET title = ?2, excerpt = ?3, tags_json = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = 'desktop' WHERE id = ?1 AND is_deleted = 0", rusqlite::params![memo_id, if title.is_empty() { None } else { Some(title) }, excerpt, tags.to_string()]).map_err(|e| e.to_string())?;
     if changed == 0 {
         return Err(format!("Memo not found or deleted: {memo_id}"));
@@ -1011,24 +1011,9 @@ pub(crate) fn restore_memo_revision(
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
     if !was_encrypted && is_encrypted {
-        let active_resources: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM resources WHERE memo_id = ?1 AND is_deleted = 0",
-                [&memo_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if active_resources > 0 {
-            return Err("Notes with images or attachments cannot be encrypted yet.".to_owned());
-        }
-        tx.execute(
-            "DELETE FROM memo_revisions WHERE memo_id = ?1 AND substr(content_markdown, 1, 27) <> '```edgeever-encrypted-note' || char(10)",
-            [&memo_id],
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        insert_revision(&tx, &current, "desktop")?;
+        return Err("encrypted_memo_conversion_forbidden: Plaintext notes cannot be converted to encrypted notes by restoring an encrypted revision.".to_owned());
     }
+    insert_revision(&tx, &current, "desktop")?;
     tx.execute("UPDATE memos SET title = ?2, excerpt = ?3, tags_json = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = 'desktop' WHERE id = ?1", rusqlite::params![memo_id, if title.is_empty() { None } else { Some(title.clone()) }, excerpt, tags.to_string()]).map_err(|e| e.to_string())?;
     tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, revision = ?6, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash, next_revision]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;

@@ -489,16 +489,17 @@ export const validateBackupRelationships = (backup: ParsedEdgeEverZip) => {
   const keyring = backup.e2eeKeyring ?? null;
   for (const item of backup.memos) {
     if (!notebooks.has(item.memo.notebookId)) invalid();
+    const envelope = parseEncryptedNoteEnvelope(item.memo.contentMarkdown);
     if (hasEncryptedNoteFencePrefix(item.memo.contentMarkdown)) {
-      const envelope = parseEncryptedNoteEnvelope(item.memo.contentMarkdown);
       if (!envelope) invalid();
       if (item.resources.length > 0) invalid();
       if (keyring && envelope!.keyId !== keyring.keyId) invalid();
     }
     for (const revision of item.revisions) {
       if (revision.memoId !== item.memo.id || revisions.has(revision.id)) invalid();
+      const revEnvelope = parseEncryptedNoteEnvelope(revision.contentMarkdown);
+      if (envelope && !revEnvelope) invalid();
       if (hasEncryptedNoteFencePrefix(revision.contentMarkdown)) {
-        const revEnvelope = parseEncryptedNoteEnvelope(revision.contentMarkdown);
         if (!revEnvelope) invalid();
         if (keyring && revEnvelope!.keyId !== keyring.keyId) invalid();
       }

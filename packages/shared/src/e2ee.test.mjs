@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   E2eeCryptoError,
+  assertMemoEncryptionTransition,
   WORKSPACE_E2EE_KDF_ALGORITHM,
   WORKSPACE_E2EE_KDF_ITERATIONS,
   WorkspaceE2eeKeyringUpsertSchema,
   decodeBase64Strict,
   decryptNoteContent,
   encodeBase64,
+  emptyDoc,
   encryptNoteContent,
   hasEncryptedNoteFencePrefix,
   hasEncryptedNoteMarker,
@@ -340,7 +342,7 @@ describe("e2ee crypto protocol", () => {
     expect(decryptedWmkRefs.at(-1).every((b) => b === 0)).toBe(true);
   });
 
-  test("schema rejects downgraded PBKDF2 iterations and suspicious overwrite allows valid encryption transitions", () => {
+  test("schema rejects downgraded PBKDF2 iterations and overwrite protection no longer exempts plaintext conversion", () => {
     const validEnvelopeMarkdown = serializeEncryptedNoteEnvelope({
       v: 1,
       alg: "A256GCM",
@@ -369,7 +371,13 @@ describe("e2ee crypto protocol", () => {
         currentContentMarkdown: longBody,
         nextContentMarkdown: validEnvelopeMarkdown,
       }),
-    ).toBe(false);
+    ).toBe(true);
+    expect(isSuspiciousMemoOverwrite("New", "", "New", "", {
+      currentContentMarkdown: "", nextContentMarkdown: validEnvelopeMarkdown,
+    })).toBe(false);
+    expect(isSuspiciousMemoOverwrite("Old", "", "New", "", {
+      currentContentMarkdown: validEnvelopeMarkdown, nextContentMarkdown: validEnvelopeMarkdown,
+    })).toBe(false);
     expect(
       isSuspiciousMemoOverwrite("Old title", "", "New title", "Short", {
         currentContentMarkdown: validEnvelopeMarkdown,
@@ -514,6 +522,19 @@ describe("e2ee crypto protocol", () => {
     expect(parsed.e2eeKeyring).toEqual(storedKeyring);
     expect(() => validateBackupRelationships(parsed)).not.toThrow();
 
+    const plaintextHistory = {
+      id: "rev_zip_1", memoId: memo.id, revision: 1, title: "Previous", tags: [],
+      contentJson: emptyDoc(), contentMarkdown: "PLAINTEXT_BACKUP_HISTORY", contentText: "PLAINTEXT_BACKUP_HISTORY",
+      contentHash: "previous-hash", createdBy: "user", createdAt: now,
+    };
+    const withHistory = (revision) => ({
+      ...parsed,
+      memos: [{ ...parsed.memos[0], revisions: [revision] }],
+    });
+    expect(() => validateBackupRelationships(withHistory(plaintextHistory))).toThrow(EdgeEverZipImportError);
+    expect(() => validateBackupRelationships(withHistory({ ...plaintextHistory, contentMarkdown: "```edgeever-encrypted-note\n{}\n```" }))).toThrow(EdgeEverZipImportError);
+    expect(() => validateBackupRelationships(withHistory({ ...plaintextHistory, contentMarkdown: encrypted.markdown }))).not.toThrow();
+
     // Mismatched keyId between encrypted note and backup keyring fails validation.
     const badKeyringBackup = {
       ...parsed,
@@ -539,5 +560,19 @@ describe("e2ee crypto protocol", () => {
     const parsedLegacy = await parseEdgeEverZip(legacyZip);
     expect(parsedLegacy.e2eeKeyring).toBeNull();
     expect(() => validateBackupRelationships(parsedLegacy)).not.toThrow();
+    expect(() => validateBackupRelationships({
+      ...parsedLegacy, memos: [{ ...parsedLegacy.memos[0], revisions: [plaintextHistory] }],
+    })).not.toThrow();
   });
+});
+
+
+test("note encryption transitions allow encrypted editing and explicit decryption callers but reject re-encryption", async () => {
+  const { markdown } = await encryptNoteContent({ memoId: "memo-transition", keyId: "ek_transition123", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "Secret" });
+  for (const plaintext of ["", "Ordinary body", "Previously decrypted"]) {
+    expect(() => assertMemoEncryptionTransition(plaintext, markdown)).toThrow(expect.objectContaining({ code: "encrypted_memo_conversion_forbidden" }));
+  }
+  expect(() => assertMemoEncryptionTransition(markdown, markdown)).not.toThrow();
+  expect(() => assertMemoEncryptionTransition(markdown, "Decrypted body")).not.toThrow();
+  expect(() => assertMemoEncryptionTransition("Ordinary", "Updated ordinary")).not.toThrow();
 });

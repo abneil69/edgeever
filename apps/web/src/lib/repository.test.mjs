@@ -1455,3 +1455,50 @@ describe("repository selection", () => {
     }
   });
 });
+
+
+test("restoring an encrypted note keeps ciphertext and cleans old drafts in the enclosing transaction", async () => {
+  const { encryptNoteContent, emptyDoc } = await import("@edgeever/shared");
+  const restoreWindow = installTestWindow();
+  const scope = "encrypted-restore";
+  try {
+    const original = await createLocalMemo(scope, { notebookId: "nb-1", title: "Neutral", contentMarkdown: "" });
+    const id = "memo-encrypted-restored";
+    const sealed = await encryptNoteContent({
+      memoId: id, keyId: "ek_restore123456", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "Secret body",
+    });
+    const memo = { ...original, id, revision: 2, isDeleted: true, contentMarkdown: sealed.markdown, contentJson: emptyDoc(), contentText: "", excerpt: "", encrypted: true };
+    await putLocalMemo(scope, memo);
+    await localDb.drafts.put({ memoId: id, title: "Neutral", tagsText: "", contentJson: original.contentJson, updatedAt: memo.updatedAt });
+    const restored = await createWebRepository(scope).restoreMemo(id);
+    expect(restored.memo.isDeleted).toBe(false);
+    expect(restored.memo.contentMarkdown).toBe(sealed.markdown);
+    expect(await localDb.drafts.get(id)).toBeUndefined();
+    expect((await localDb.syncQueue.get(`memo.restore:${id}`)).kind).toBe("memo.restore");
+  } finally {
+    restoreWindow();
+  }
+});
+
+
+test("plain notes reject encrypted updates and encrypted history without modifying local content or queue", async () => {
+  const { encryptNoteContent, emptyDoc } = await import("@edgeever/shared");
+  const { putLocalMemoRevisions } = await import("./local-mirror.ts");
+  const restoreWindow = installTestWindow();
+  const scope = "forbid-encrypted-conversion";
+  try {
+    const base = await createLocalMemo(scope, { notebookId: "nb-1", contentMarkdown: "Plain body" });
+    const memo = { ...base, id: "memo-stable-plain", revision: 2 };
+    await putLocalMemo(scope, memo);
+    const sealed = await encryptNoteContent({ memoId: memo.id, keyId: "ek_restore123456", masterKey: new Uint8Array(32).fill(7), plaintextMarkdown: "Former encrypted body" });
+    await putLocalMemoRevisions(scope, [{ id: "rev-encrypted", memoId: memo.id, revision: 1, title: "Former", contentJson: emptyDoc(), contentMarkdown: sealed.markdown, contentText: "", tags: [], actor: "user:test", createdAt: memo.createdAt }]);
+    const repository = createWebRepository(scope);
+    await expect(repository.updateMemo(memo, { expectedRevision: 2, expectedContentHash: memo.contentHash, title: "", tags: [], contentJson: emptyDoc(), contentMarkdown: sealed.markdown }))
+      .rejects.toMatchObject({ code: "encrypted_memo_conversion_forbidden" });
+    await expect(repository.restoreMemoRevision(memo.id, "rev-encrypted"))
+      .rejects.toMatchObject({ code: "encrypted_memo_conversion_forbidden" });
+    expect(await getLocalMemo(scope, memo.id)).toEqual(memo);
+    expect(await localDb.syncQueue.count()).toBe(0);
+    expect(await localDb.revisions.where("memoId").equals(memo.id).count()).toBe(1);
+  } finally { restoreWindow(); }
+});

@@ -337,7 +337,10 @@ describe("Phase 2 E2EE security boundaries", () => {
     expect(editorPaneSource).toContain("shouldShow={aiBubbleMenu.shouldShow}");
     expect(editorPaneSource).toContain("dom = editor.view.dom;");
     expect(editorPaneSource).toContain("persist={!isEncryptedNote}");
-    expect(editorPaneSource).toContain("removeOutlineSnapshot(target.id);");
+    const mirrorSource = readFileSync(new URL("../local-mirror.ts", import.meta.url), "utf8");
+    expect(mirrorSource).toContain("removeOutlineSnapshot(memo.id);");
+    expect(editorPaneSource).not.toContain("onRequestEncryptNote");
+    expect(editorPaneSource).toContain("handleConfirmDecryptNote");
     expect(editorPaneSource).toContain("<EncryptedPlaintextExportConfirmDialog");
 
     const editorOutlineSource = readFileSync(

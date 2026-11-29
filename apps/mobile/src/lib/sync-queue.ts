@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ApiRequestError, type createEdgeEverClient } from "@edgeever/client";
 import {
+  assertMemoReadyForEncryption,
   createEmptySyncQueueSummary,
   createEmptySyncRunResult,
   emptyDoc,
@@ -102,6 +103,9 @@ export const queueMobileMemoUpdate = async (scope: string, payload: MobileMemoUp
   const id = getMobileMemoUpdateQueueId(payload.memoId);
   await mutateMobileSyncQueue(scope, (items) => {
     const pendingCreate = items.find((item): item is MobileMemoCreateSyncQueueItem => item.kind === "memo.create" && item.memoId === payload.memoId);
+    if (isValidEncryptedNoteEnvelope(payload.contentMarkdown)) {
+      assertMemoReadyForEncryption(payload.memoId, payload.expectedRevision, Boolean(pendingCreate));
+    }
     if (pendingCreate) {
       return items.map((item) => item.id === pendingCreate.id ? {
         ...pendingCreate,

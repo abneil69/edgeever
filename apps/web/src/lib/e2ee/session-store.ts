@@ -250,6 +250,14 @@ export class E2eeSessionManager {
     }
   }
 
+  private assertCurrentSession(scope: string, generation: number, key?: Uint8Array) {
+    if (this.scope === scope && this.keyGeneration === generation) return;
+    zeroizeBytes(key);
+    throw Object.assign(new Error("E2EE operation cancelled because the session changed or locked."), {
+      code: "e2ee_session_cancelled",
+    });
+  }
+
   setScope = (nextScope: string) => {
     const normalized = nextScope.trim() || "default";
     if (normalized === this.scope) return;
@@ -300,18 +308,19 @@ export class E2eeSessionManager {
     passphrase: string,
     putKeyring: (payload: WorkspaceE2eeKeyringUpsertPayload) => Promise<WorkspaceE2eeKeyringResponse>,
   ): Promise<WorkspaceE2eeKeyring> => {
-    const initialized = await initializeWorkspaceKeyring(
-      { passphrase },
-      this.provider,
-    );
+    const startScope = this.scope;
+    const startGeneration = this.keyGeneration;
+    const initialized = await initializeWorkspaceKeyring({ passphrase }, this.provider);
     try {
+      this.assertCurrentSession(startScope, startGeneration, initialized.masterKey);
       const response = await putKeyring(initialized.keyring);
+      this.assertCurrentSession(startScope, startGeneration, initialized.masterKey);
       if (!response.configured || !response.keyring) {
         throw new Error("Server did not return a configured E2EE keyring.");
       }
       this.zeroizeAllKeys();
       this.keyring = response.keyring;
-      this.writeCachedKeyring(this.scope, response.keyring);
+      this.writeCachedKeyring(startScope, response.keyring);
       this.masterKey = initialized.masterKey;
       this.masterKeyId = response.keyring.keyId;
       this.lastActivityAt = this.now();
@@ -325,17 +334,15 @@ export class E2eeSessionManager {
   };
 
   unlockWithPassphrase = async (passphrase: string): Promise<{ keyId: string }> => {
-    const keyring = this.keyring ?? this.readCachedKeyring(this.scope);
+    const startScope = this.scope;
+    const startGeneration = this.keyGeneration;
+    const keyring = this.keyring ?? this.readCachedKeyring(startScope);
+    this.assertCurrentSession(startScope, startGeneration);
     if (!keyring) {
       throw new Error("E2EE keyring is not configured.");
     }
-    const masterKey = await unlockWorkspaceMasterKey(
-      {
-        passphrase,
-        keyring,
-      },
-      this.provider,
-    );
+    const masterKey = await unlockWorkspaceMasterKey({ passphrase, keyring }, this.provider);
+    this.assertCurrentSession(startScope, startGeneration, masterKey);
     this.zeroizeAllKeys();
     this.keyring = keyring;
     this.masterKey = masterKey;
@@ -380,26 +387,27 @@ export class E2eeSessionManager {
     newPassphrase: string,
     putKeyring: (payload: WorkspaceE2eeKeyringUpsertPayload) => Promise<WorkspaceE2eeKeyringResponse>,
   ): Promise<WorkspaceE2eeKeyring> => {
-    const currentKeyring = this.keyring ?? this.readCachedKeyring(this.scope);
+    const startScope = this.scope;
+    const startGeneration = this.keyGeneration;
+    const currentKeyring = this.keyring ?? this.readCachedKeyring(startScope);
+    this.assertCurrentSession(startScope, startGeneration);
     if (!currentKeyring) {
       throw new Error("E2EE keyring is not configured.");
     }
     const rotated = await rotateWorkspacePassphrase(
-      {
-        currentPassphrase,
-        newPassphrase,
-        currentKeyring,
-      },
+      { currentPassphrase, newPassphrase, currentKeyring },
       this.provider,
     );
     try {
+      this.assertCurrentSession(startScope, startGeneration, rotated.masterKey);
       const response = await putKeyring(rotated.keyring);
+      this.assertCurrentSession(startScope, startGeneration, rotated.masterKey);
       if (!response.configured || !response.keyring) {
         throw new Error("Server did not return the updated E2EE keyring.");
       }
       this.zeroizeAllKeys();
       this.keyring = response.keyring;
-      this.writeCachedKeyring(this.scope, response.keyring);
+      this.writeCachedKeyring(startScope, response.keyring);
       this.masterKey = rotated.masterKey;
       this.masterKeyId = response.keyring.keyId;
       this.lastActivityAt = this.now();
@@ -524,6 +532,7 @@ export class E2eeSessionManager {
   };
 
   lock = async (reason: E2eeLockReason = "manual"): Promise<void> => {
+    this.keyGeneration += 1;
     if (this.lockPromise) return this.lockPromise;
     if (!this.masterKey && this.noteDekCache.size === 0) {
       if (this.lastLockReason !== reason) {

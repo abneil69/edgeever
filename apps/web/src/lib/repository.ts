@@ -1,7 +1,8 @@
 import type { NotebookUpdateInput } from "@edgeever/shared";
 import { assertLocalMemoSnapshot } from "./local-memo-guard";
 import { localizeDefaultMemoTemplate } from "@edgeever/shared/memo-template-seeds";
-import { emptyDoc, hasEncryptedNoteMarker, markdownToDoc, type MemoDetail, type MemoRevision, type MemoTemplate, type Notebook, type Resource, type ResourceListItem, type ResourceStorageSummary, type TagSummary, type TiptapDoc } from "@edgeever/shared";
+import { assertLocalMemoReadyForEncryption } from "./e2ee/memo-encryption-guard";
+import { assertMemoEncryptionTransition, emptyDoc, hasEncryptedNoteMarker, markdownToDoc, type MemoDetail, type MemoRevision, type MemoTemplate, type Notebook, type Resource, type ResourceListItem, type ResourceStorageSummary, type TagSummary, type TiptapDoc } from "@edgeever/shared";
 import { api } from "@/lib/api";
 import {
   getLocalMemo,
@@ -588,6 +589,11 @@ export const createWebRepository = (scope: string): EdgeEverRepository => {
   },
 
   async updateMemo(memo, input, options) {
+    const nextMarkdown = input.contentMarkdown;
+    if (nextMarkdown !== undefined && hasEncryptedNoteMarker(nextMarkdown)) {
+      await assertLocalMemoReadyForEncryption(memo.id, memo.revision);
+      assertMemoEncryptionTransition(memo.contentMarkdown, nextMarkdown);
+    }
     const payload: MemoUpdateSyncPayload = { ...input, memoId: memo.id };
     const updated = await runLocalDatabaseOperationWithRecovery(() =>
       localDb.transaction("rw", [localDb.memos, localDb.syncQueue, localDb.revisions, localDb.drafts], async () => {
@@ -619,7 +625,7 @@ export const createWebRepository = (scope: string): EdgeEverRepository => {
   },
 
   async restoreMemo(memoId) {
-    const memo = await localDb.transaction("rw", [localDb.memos, localDb.notebooks, localDb.syncQueue], async () => {
+    const memo = await localDb.transaction("rw", [localDb.memos, localDb.notebooks, localDb.syncQueue, localDb.revisions, localDb.drafts], async () => {
       await restoreLocalMemo(scope, memoId);
       await queueMemoRestore(scope, { memoId });
       return getLocalMemo(scope, memoId);
@@ -645,6 +651,7 @@ export const createWebRepository = (scope: string): EdgeEverRepository => {
       if (isOffline()) throw new Error("Revision is not available offline");
       return api.restoreMemoRevision(memoId, revisionId);
     }
+    assertMemoEncryptionTransition(memo.contentMarkdown, revision.contentMarkdown);
     if (hasEncryptedNoteMarker(memo.contentMarkdown) && !hasEncryptedNoteMarker(revision.contentMarkdown)) {
       throw new Error("encrypted_memo_decrypt_requires_intent: Restoring a plaintext revision onto an encrypted note requires explicit decryption.");
     }

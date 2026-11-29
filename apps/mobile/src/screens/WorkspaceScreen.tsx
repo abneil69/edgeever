@@ -32,12 +32,9 @@ import { Alert, Pressable, Text } from "../components/LocalizedText";
 import { ApiRequestError } from "@edgeever/client";
 import {
   DEFAULT_MEMO_TITLE,
-  emptyDoc,
+  assertMemoEncryptionTransition,
   getNotebookScopeIds,
   hasDiagramDocumentMarker,
-  hasInfographicDocumentMarker,
-  hasPosterDocumentMarker,
-  hasTableDocumentMarker,
   markdownToDoc,
   type MemoDetail,
   type MemoSummary,
@@ -207,11 +204,7 @@ export const WorkspaceScreen = ({
   const [revisionMemo, setRevisionMemo] = useState<MemoDetail | null>(null);
   const [e2eeSetupOpen, setE2eeSetupOpen] = useState(false);
   const [e2eeUnlockOpen, setE2eeUnlockOpen] = useState(false);
-  const [e2eePendingAction, setE2eePendingAction] = useState<
-    | { kind: "create" }
-    | { kind: "encrypt"; memo: MemoDetail }
-    | null
-  >(null);
+  const [e2eePendingCreate, setE2eePendingCreate] = useState(false);
   const {
     clearSelection,
     enterSelectionMode,
@@ -1009,6 +1002,7 @@ export const WorkspaceScreen = ({
     mutationFn: async ({ memo, payload }: { memo: MemoDetail; payload: MobileMemoUpdatePayload }) => {
       const syncBaseMemo = await resolveLocalMemo(dataScope, memo.id) ?? memo;
       const optimisticMemo = createOptimisticMemo(syncBaseMemo, payload);
+      assertMemoEncryptionTransition(syncBaseMemo.contentMarkdown, optimisticMemo.contentMarkdown);
       const queuePayload = {
         memoId: syncBaseMemo.id,
         expectedRevision: syncBaseMemo.revision,
@@ -1133,91 +1127,17 @@ export const WorkspaceScreen = ({
     if (!canCreateMemo) return;
     const status = mobileE2eeSession.getSnapshot();
     if (!status.configured) {
-      setE2eePendingAction({ kind: "create" });
+      setE2eePendingCreate(true);
       setE2eeSetupOpen(true);
       return;
     }
     if (!status.unlocked) {
-      setE2eePendingAction({ kind: "create" });
+      setE2eePendingCreate(true);
       setE2eeUnlockOpen(true);
       return;
     }
     void executeCreateEncryptedMemo();
   }, [canCreateMemo, executeCreateEncryptedMemo]);
-
-  const confirmEncryptMemo = useCallback((memo: MemoDetail) => {
-    const catalog = getMobileCatalog(resolvedLocale);
-    const e2eeCopy = catalog.e2ee;
-    Alert.alert(e2eeCopy.encryptConfirmTitle, e2eeCopy.encryptConfirmDescription, [
-      { text: catalog.common.cancel, style: "cancel" },
-      {
-        text: e2eeCopy.encryptConfirmButton,
-        style: "destructive",
-        onPress: () => {
-          void (async () => {
-            try {
-              const sealed = await mobileE2eeSession.encryptMemo(memo.id, memo.contentMarkdown);
-              await localUpdateMemoMutation.mutateAsync({
-                memo,
-                payload: {
-                  contentJson: emptyDoc(),
-                  contentMarkdown: sealed.markdown,
-                },
-              });
-              await clearMobileMemoDraft(memo.id).catch(() => undefined);
-              queryClient.removeQueries({ queryKey: ["mobile", "memo-revisions", memo.id] });
-            } catch (error) {
-              Alert.alert(
-                e2eeCopy.encryptNoteAction,
-                error instanceof Error ? error.message : e2eeCopy.cannotEncryptAttachments,
-              );
-            }
-          })();
-        },
-      },
-    ]);
-  }, [localUpdateMemoMutation, queryClient, resolvedLocale]);
-
-  const handleRequestEncryptNote = useCallback((memo: MemoDetail) => {
-    const e2eeCopy = getMobileCatalog(resolvedLocale).e2ee;
-    if (isMobileEncryptedMemo(memo) || memo.isDeleted) return;
-    if (
-      hasDiagramDocumentMarker(memo.contentMarkdown)
-      || hasTableDocumentMarker(memo.contentMarkdown)
-      || hasPosterDocumentMarker(memo.contentMarkdown)
-      || hasInfographicDocumentMarker(memo.contentMarkdown)
-    ) {
-      Alert.alert(e2eeCopy.encryptNoteAction, e2eeCopy.cannotEncryptStructured);
-      return;
-    }
-    void (async () => {
-      try {
-        if (client) {
-          const { resources } = await client.listResources();
-          const hasAttachment = resources.some((resource) => resource.memoId === memo.id && !resource.memoDeleted)
-            || /\/api\/v1\/resources\//.test(memo.contentMarkdown);
-          if (hasAttachment) {
-            Alert.alert(e2eeCopy.encryptNoteAction, e2eeCopy.cannotEncryptAttachments);
-            return;
-          }
-        }
-      } catch {
-        // Server enforces attachment exclusion atomically on write.
-      }
-      const status = mobileE2eeSession.getSnapshot();
-      if (!status.configured) {
-        setE2eePendingAction({ kind: "encrypt", memo });
-        setE2eeSetupOpen(true);
-        return;
-      }
-      if (!status.unlocked) {
-        setE2eePendingAction({ kind: "encrypt", memo });
-        setE2eeUnlockOpen(true);
-        return;
-      }
-      confirmEncryptMemo(memo);
-    })();
-  }, [client, confirmEncryptMemo, resolvedLocale]);
 
   const handleRequestDecryptNote = useCallback((memo: MemoDetail, plaintextMarkdown: string) => {
     const catalog = getMobileCatalog(resolvedLocale);
@@ -1630,7 +1550,6 @@ export const WorkspaceScreen = ({
         onDecryptNote={handleRequestDecryptNote}
         onDelete={handleDeleteMemo}
         onDeleteResource={handleDeleteResource}
-        onEncryptNote={handleRequestEncryptNote}
         onRichEdit={openRichEditor}
         onOpenRevisions={setRevisionMemo}
         onRenameResource={handleRenameResource}
@@ -1733,13 +1652,12 @@ export const WorkspaceScreen = ({
         client={client}
         onClose={() => {
           setE2eeSetupOpen(false);
-          if (!mobileE2eeSession.getSnapshot().unlocked) setE2eePendingAction(null);
+          if (!mobileE2eeSession.getSnapshot().unlocked) setE2eePendingCreate(false);
         }}
         onConfigured={() => {
-          const action = e2eePendingAction;
-          setE2eePendingAction(null);
-          if (action?.kind === "create") void executeCreateEncryptedMemo();
-          else if (action?.kind === "encrypt") confirmEncryptMemo(action.memo);
+          const shouldCreate = e2eePendingCreate;
+          setE2eePendingCreate(false);
+          if (shouldCreate) void executeCreateEncryptedMemo();
         }}
         visible={e2eeSetupOpen}
       />
@@ -1747,13 +1665,12 @@ export const WorkspaceScreen = ({
       <MobileE2eeUnlockModal
         onClose={() => {
           setE2eeUnlockOpen(false);
-          if (!mobileE2eeSession.getSnapshot().unlocked) setE2eePendingAction(null);
+          if (!mobileE2eeSession.getSnapshot().unlocked) setE2eePendingCreate(false);
         }}
         onUnlocked={() => {
-          const action = e2eePendingAction;
-          setE2eePendingAction(null);
-          if (action?.kind === "create") void executeCreateEncryptedMemo();
-          else if (action?.kind === "encrypt") confirmEncryptMemo(action.memo);
+          const shouldCreate = e2eePendingCreate;
+          setE2eePendingCreate(false);
+          if (shouldCreate) void executeCreateEncryptedMemo();
         }}
         visible={e2eeUnlockOpen}
       />

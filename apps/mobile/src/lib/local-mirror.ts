@@ -14,6 +14,7 @@ import {
 } from "@edgeever/shared";
 import * as SQLite from "expo-sqlite";
 import { serializeMobileDatabaseWrites } from "./mobile-database-access";
+import { clearMobileMemoDraft } from "./mobile-drafts";
 import { filterLocalMemosByExactTag, summarizeMobileTags } from "./mobile-tags";
 
 const DATABASE_NAME = "edgeever-mobile.db";
@@ -234,6 +235,12 @@ export const resolveLocalMemo = async (scope: string, memoId: string): Promise<M
 export const upsertLocalMemo = async (scope: string, memo: MemoDetail) => {
   const db = await getDatabase();
   await upsertMemo(db, scope, memo);
+  await clearEncryptedMemoDrafts([memo]);
+};
+
+const clearEncryptedMemoDrafts = async (memos: MemoDetail[]) => {
+  await Promise.all(memos.filter((memo) => hasEncryptedNoteMarker(memo.contentMarkdown))
+    .map((memo) => clearMobileMemoDraft(memo.id)));
 };
 
 export const deleteLocalMemo = async (scope: string, memoId: string) => {
@@ -270,6 +277,7 @@ export const replaceLocalMemoId = async (scope: string, temporaryId: string, mem
       new Date().toISOString()
     );
   });
+  await clearEncryptedMemoDrafts([memo]);
 };
 
 export const syncMobileLocalMirror = async (
@@ -338,6 +346,7 @@ const performMobileLocalMirrorSync = async (
           }
         });
         loadedCount += memos.length;
+        await clearEncryptedMemoDrafts(memos);
         await options.onBootstrapProgress?.({ loadedCount, totalCount: page.totalCount ?? snapshotTotalCount });
       }
       if (page.nextAfterId === null) {
@@ -377,8 +386,9 @@ const performMobileLocalMirrorSync = async (
           await tx.runAsync(`DELETE FROM mobile_notebooks WHERE scope = ? AND id = ?`, scope, change.entityId);
         }
       }
-      await setCursor(tx, scope, page.cursor);
     });
+    await clearEncryptedMemoDrafts(page.changes.flatMap((change) => change.memo ? [change.memo] : []));
+    await setCursor(db, scope, page.cursor);
     cursor = page.cursor;
     if (!page.hasMore) {
       return cursor;

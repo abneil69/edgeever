@@ -188,3 +188,69 @@ describe("E2eeSessionManager", () => {
     expect(verified.plaintextMarkdown).toBe("Body v2 saved during lock");
   });
 });
+
+for (const operation of ["initialize", "unlock", "rotate"]) {
+  for (const cancel of ["lock", "scope"]) {
+    for (const stage of operation === "unlock" ? ["kdf"] : ["kdf", "write"]) {
+      test(`E2EE ${operation} cancels and zeroizes on ${cancel} during ${stage}`, async () => {
+        const storage = createMemoryStorage();
+        let tracking = false;
+        let paused = false;
+        let enter;
+        let release;
+        const entered = new Promise((resolve) => { enter = resolve; });
+        const gate = new Promise((resolve) => { release = resolve; });
+        const keys = [];
+        const provider = {
+          ...webCryptoE2eeProvider,
+          randomBytes: async (length) => {
+            const bytes = await webCryptoE2eeProvider.randomBytes(length);
+            if (tracking && length === 32) keys.push(bytes);
+            return bytes;
+          },
+          pbkdf2Sha256: async (passphrase, salt, iterations, length) => {
+            if (tracking && stage === "kdf" && !paused) {
+              paused = true;
+              enter();
+              await gate;
+            }
+            return webCryptoE2eeProvider.pbkdf2Sha256(passphrase, salt, iterations, length);
+          },
+          aesGcmDecrypt: async (key, iv, ciphertext, aad) => {
+            const bytes = await webCryptoE2eeProvider.aesGcmDecrypt(key, iv, ciphertext, aad);
+            if (tracking && bytes.length === 32) keys.push(bytes);
+            return bytes;
+          },
+        };
+        const manager = new E2eeSessionManager({ storage, provider });
+        await manager.setScope("account-a");
+        const putKeyring = async (payload) => {
+          if (tracking && stage === "write") { enter(); await gate; }
+          return { configured: true, keyring: { ...payload, revision: 1, createdAt: "2026-11-29T00:00:00.000Z", updatedAt: "2026-11-29T00:00:00.000Z" } };
+        };
+        if (operation !== "initialize") {
+          await manager.initializePassphrase("race-password", putKeyring);
+          if (operation === "unlock") await manager.lock("manual");
+        }
+        const cachedBefore = JSON.stringify([...storage.data]);
+        tracking = true;
+        let pending;
+        if (operation === "initialize") pending = manager.initializePassphrase("race-password", putKeyring);
+        else if (operation === "unlock") pending = manager.unlockWithPassphrase("race-password");
+        else pending = manager.rotatePassphrase("race-password", "next-password", putKeyring);
+        await entered;
+        const cancelled = pending.catch((error) => error);
+        if (cancel === "lock") await manager.lock("lock-screen");
+        else await manager.setScope("account-b");
+        release();
+        expect(await cancelled).toMatchObject({ code: "e2ee_session_cancelled" });
+        expect(manager.getSnapshot().unlocked).toBe(false);
+        if (cancel === "scope") expect(manager.getSnapshot().keyring).toBeNull();
+        expect(keys.length).toBeGreaterThan(0);
+        expect(keys.every((key) => key.every((byte) => byte === 0))).toBe(true);
+        expect(JSON.stringify([...storage.data])).toBe(cachedBefore);
+        expect(() => manager.exportMasterKeyBase64ForBiometric()).toThrow("Unlock");
+      });
+    }
+  }
+}

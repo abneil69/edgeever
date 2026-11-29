@@ -1097,6 +1097,47 @@ mod tests {
         assert_eq!(by_title["memos"][0]["encrypted"], true);
         assert_eq!(by_title["memos"][0]["excerpt"], "");
 
+        // An unsynced create keeps its original payload and cannot accept ciphertext updates.
+        let before_outbox = crate::sync::sync_outbox_list(
+            &database,
+            &json!({ "memoId": encrypted_id, "includeConflicts": true }),
+        )
+        .unwrap();
+        assert_eq!(before_outbox["items"].as_array().unwrap().len(), 1);
+        let unsynced_err = crate::memo::update_memo(
+            &database,
+            &json!({ "memoId": encrypted_id, "contentMarkdown": envelope }),
+        )
+        .unwrap_err();
+        assert!(unsynced_err.contains("e2ee_memo_not_synced"));
+        assert_eq!(
+            crate::sync::sync_outbox_list(
+                &database,
+                &json!({ "memoId": encrypted_id, "includeConflicts": true }),
+            )
+            .unwrap(),
+            before_outbox
+        );
+
+        // Use the actual create acknowledgement to give the fixture a stable server identity.
+        let acknowledge_create = |memo: &Value, remote_id: &str| {
+            let outbox_id: i64 = database.query_row(
+                "SELECT id FROM _edgeever_sidecar_outbox WHERE entity_id = ?1 AND kind = 'memo.create'",
+                [memo["id"].as_str().unwrap()], |row| row.get(0),
+            )
+            .unwrap();
+            let mut remote = memo.clone();
+            remote["id"] = json!(remote_id);
+            remote["revision"] = json!(1);
+            crate::sync::sync_outbox_ack(
+                &database,
+                &json!({ "id": outbox_id, "remoteMemo": remote }),
+            )
+            .unwrap();
+            remote_id.to_owned()
+        };
+        let encrypted_id = acknowledge_create(&created, "memo_encrypted_synced");
+
         // Decrypting an encrypted note without explicit e2eeTransition is rejected.
         let silent_decrypt_err = crate::memo::update_memo(
             &database,
@@ -1143,17 +1184,42 @@ mod tests {
         let coalesced_json: Value = serde_json::from_str(&coalesced_payload).unwrap();
         assert_eq!(coalesced_json["e2eeTransition"], "decrypt");
 
-        // Re-encrypt for subsequent merge/resource tests.
-        let _reencrypted = crate::memo::update_memo(
+        // Explicit decryption is one-way, including through encrypted revision restore.
+        let before_reencrypt = crate::memo::memo_value(&database, &encrypted_id, true).unwrap();
+        let reencrypt_error = crate::memo::update_memo(
             &database,
-            &json!({
-                "memoId": encrypted_id,
-                "title": "Secret Vault",
-                "contentMarkdown": envelope,
-                "tags": ["vault"]
-            }),
-        )
-        .unwrap();
+            &json!({ "memoId": encrypted_id, "contentMarkdown": envelope }),
+        ).unwrap_err();
+        assert!(reencrypt_error.contains("encrypted_memo_conversion_forbidden"));
+        assert_eq!(crate::memo::memo_value(&database, &encrypted_id, true).unwrap(), before_reencrypt);
+        let encrypted_revision_id: String = database.query_row(
+            "SELECT id FROM memo_revisions WHERE memo_id = ?1 AND content_markdown = ?2 LIMIT 1",
+            rusqlite::params![encrypted_id, envelope], |row| row.get(0),
+        ).unwrap();
+        let restore_error = crate::memo::restore_memo_revision(
+            &database, &json!({ "memoId": encrypted_id, "revisionId": encrypted_revision_id }),
+        ).unwrap_err();
+        assert!(restore_error.contains("encrypted_memo_conversion_forbidden"));
+
+        // New encrypted notes arrive from the online API through sync.apply.
+        let mut new_encrypted = created.clone();
+        new_encrypted["id"] = json!("memo_new_encrypted");
+        new_encrypted["revision"] = json!(1);
+        apply_sync_changes(&database, &json!({ "changes": [{
+            "entityType": "memo", "operation": "upsert", "entityId": "memo_new_encrypted", "memo": new_encrypted
+        }] })).unwrap();
+        let encrypted_id = "memo_new_encrypted";
+        let edited = crate::memo::update_memo(
+            &database, &json!({ "memoId": encrypted_id, "title": "Encrypted edit", "contentMarkdown": envelope }),
+        ).unwrap();
+        assert_eq!(edited["contentText"], "");
+        let revision_id: String = database.query_row(
+            "SELECT id FROM memo_revisions WHERE memo_id = ?1 LIMIT 1", [encrypted_id], |row| row.get(0),
+        ).unwrap();
+        let restored_encrypted = crate::memo::restore_memo_revision(
+            &database, &json!({ "memoId": encrypted_id, "revisionId": revision_id }),
+        ).unwrap();
+        assert_eq!(restored_encrypted["memo"]["contentMarkdown"], envelope);
 
         let plain = crate::memo::create_memo(
             &database,
@@ -1165,7 +1231,37 @@ mod tests {
             }),
         )
         .unwrap();
-        let plain_id = plain["id"].as_str().unwrap().to_owned();
+        let temporary_id = plain["id"].as_str().unwrap();
+        let unsynced_err = crate::memo::update_memo(
+            &database,
+            &json!({ "memoId": temporary_id, "contentMarkdown": envelope }),
+        )
+        .unwrap_err();
+        assert!(unsynced_err.contains("e2ee_memo_not_synced"));
+        assert_eq!(
+            crate::memo::memo_value(&database, temporary_id, true).unwrap()["contentMarkdown"],
+            "plain body"
+        );
+        let plain_id = acknowledge_create(&plain, "memo_plain_synced");
+
+        // A stable id is still ineligible while a create remains queued, including conflicts.
+        database.execute(
+            "INSERT INTO _edgeever_sidecar_outbox (kind, entity_id, payload_json, status) VALUES ('memo.create', ?1, '{}', 'conflict')",
+            [&plain_id],
+        )
+        .unwrap();
+        let pending_err = crate::memo::update_memo(
+            &database,
+            &json!({ "memoId": plain_id, "contentMarkdown": envelope }),
+        )
+        .unwrap_err();
+        assert!(pending_err.contains("e2ee_memo_not_synced"));
+        database
+            .execute(
+                "DELETE FROM _edgeever_sidecar_outbox WHERE kind = 'memo.create' AND entity_id = ?1",
+                [&plain_id],
+            )
+            .unwrap();
 
         // Merging an encrypted note must be rejected.
         let merge_err = crate::memo::merge_memos(
@@ -1198,13 +1294,13 @@ mod tests {
             }),
         )
         .unwrap_err();
-        assert!(attach_err.contains("attachments"));
+        assert!(attach_err.contains("encrypted_memo_conversion_forbidden"));
 
-        // Once resource is removed, encrypting wipes cached plaintext revisions atomically.
+        // Removing the resource does not make an existing plaintext note convertible.
         database
             .execute("UPDATE resources SET is_deleted = 1 WHERE id = 'res_1'", [])
             .unwrap();
-        let converted = crate::memo::update_memo(
+        let conversion_error = crate::memo::update_memo(
             &database,
             &json!({
                 "memoId": plain_id,
@@ -1213,9 +1309,9 @@ mod tests {
                 "tags": []
             }),
         )
-        .unwrap();
-        assert_eq!(converted["excerpt"], "");
-        assert_eq!(converted["contentText"], "");
+        .unwrap_err();
+        assert!(conversion_error.contains("encrypted_memo_conversion_forbidden"));
+        assert_eq!(crate::memo::memo_value(&database, &plain_id, true).unwrap()["contentMarkdown"], "plain body");
         let remaining_revs: i64 = database
             .query_row(
                 "SELECT COUNT(*) FROM memo_revisions WHERE memo_id = ?1",
@@ -1223,7 +1319,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(remaining_revs, 0);
+        assert_eq!(remaining_revs, 1);
 
         // Sync upsert forces empty excerpt/content_text/empty doc and wipes old plaintext revisions.
         let synced_plain = crate::memo::create_memo(
