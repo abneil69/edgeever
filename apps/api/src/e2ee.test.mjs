@@ -14,10 +14,13 @@ import {
   initializeWorkspaceKeyring,
   rotateWorkspacePassphrase,
   serializePosterDocument,
+  serializeTableDocument,
+  parseTableDocument,
   unlockWorkspaceMasterKey,
 } from "@edgeever/shared";
 import {
   createEdgeEverZip,
+  createBackupTableReaders,
   parseEdgeEverZip,
   restoreEdgeEverZip,
   validateBackupRelationships,
@@ -944,6 +947,61 @@ describe("E2EE public notebook site, Companion, and MCP isolation", () => {
 });
 
 describe("E2EE revision restore plaintext cleanup & cross-instance ZIP backup/restore", () => {
+  test("a chunked table ZIP restores alongside an encrypted memo and its original keyring", async () => {
+    const source = setupFixture();
+    const target = setupFixture();
+    for (const fixture of [source, target]) {
+      fixture.sqlite.exec("INSERT INTO ee_table_activation VALUES (1, 'fixture', 0, 0)");
+    }
+    const clientFor = (fixture) => createEdgeEverClient({
+      baseUrl: "http://edgeever.test",
+      fetch: (input, init) => fixture.app.fetch(new Request(input, init), fixture.env),
+    });
+    const client = clientFor(source);
+    const destination = clientFor(target);
+    const passphrase = "mixed-table-archive-test";
+    const { keyring, masterKey } = await initializeWorkspaceKeyring({ passphrase });
+    await client.putE2eeKeyring(keyring);
+    const actor = { actorType: "user", actorId: "usr_owner" };
+    const draft = await createMemoRecord(source.db, WORKSPACE_ID, { notebookId: NOTEBOOK_ID, contentMarkdown: "" }, actor, "owner");
+    const secret = await encryptNoteContent({ memoId: draft.id, keyId: keyring.keyId, masterKey, plaintextMarkdown: "Private text" });
+    await updateMemoRecord(source.db, WORKSPACE_ID, draft.id, { contentMarkdown: secret.markdown }, actor, "owner");
+    const records = [{ id: "first", cells: { name: "Shared row" } }];
+    const table = await createMemoRecord(source.db, WORKSPACE_ID, {
+      notebookId: NOTEBOOK_ID, contentMarkdown: serializeTableDocument({
+        schemaVersion: 1, fields: [{ id: "name", name: "Name", type: "text" }], records, view: { filters: [], sort: null },
+      }),
+    }, actor, "owner");
+    const state = await client.getJsonBackupState();
+    const read = (query) => client.getJsonBackupData(state, query);
+    const archive = await parseEdgeEverZip(await createEdgeEverZip({
+      listNotebooks: () => read({ kind: "notebooks" }),
+      listPrompts: () => read({ kind: "prompts" }),
+      getE2eeKeyring: () => read({ kind: "e2ee-keyring" }),
+      getPage: async () => ({ ...await read({ kind: "memos", tableChunks: "1" }), tableChunks: true, totalCount: state.counts.memos, nextOffset: null }),
+      readRevisions: (memoId, after) => read({ kind: "revisions", memoId, after }),
+      ...createBackupTableReaders(read),
+    }, { edgeeverVersion: "2.36.1", buildId: "test" }));
+    expect(archive.manifest.formatVersion).toBe(3);
+    await restoreEdgeEverZip(archive, {
+      restoreNotebooks: destination.restoreJsonNotebooks, restoreMemos: destination.restoreJsonMemos,
+      restoreE2eeKeyring: destination.restoreJsonE2eeKeyring, tableRestore: destination.jsonTableRestore,
+    });
+    const restoredKeyring = (await destination.getE2eeKeyring()).keyring;
+    const restored = await getMemoDetail(target.db, WORKSPACE_ID, draft.id);
+    expect((await decryptNoteContent({
+      memoId: draft.id, masterKey: await unlockWorkspaceMasterKey({ passphrase, keyring: restoredKeyring }),
+      envelopeOrMarkdown: restored.contentMarkdown, expectedKeyId: keyring.keyId,
+    })).plaintextMarkdown).toBe("Private text");
+    const restoredTable = await getMemoDetail(target.db, WORKSPACE_ID, table.id);
+    expect(parseTableDocument(restoredTable.contentMarkdown).records).toEqual(records);
+
+    await expect(destination.jsonTableRestore.start({ restoreId: crypto.randomUUID(), memo: { ...restoredTable, id: draft.id }, snapshots: 1 }))
+      .rejects.toThrow("A table restore cannot replace an encrypted note.");
+    await expect(destination.jsonTableRestore.start({ restoreId: crypto.randomUUID(), memo: restored, snapshots: 1 }))
+      .rejects.toThrow("Encrypted notes must use the encrypted memo restore path.");
+  });
+
   test("decrypted notes cannot regain encryption through history, while explicit revision decryption remains available", async () => {
     const f = setupFixture();
     const actor = { actorType: "user", actorId: "usr_owner" };

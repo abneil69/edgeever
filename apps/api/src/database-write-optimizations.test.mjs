@@ -9,6 +9,7 @@ import {
   mergeMemosRecord,
   updateMemoRecord,
 } from "./index.ts";
+import { SharedTableMigration } from "./table-storage-migration.ts";
 
 const executionContext = {
   passThroughOnException() {},
@@ -352,6 +353,67 @@ describe("database write optimizations", () => {
     const changesAfterRepair = sqlite.query("SELECT total_changes() AS count").get().count;
     expect((await request()).status).toBe(200);
     expect(sqlite.query("SELECT total_changes() AS count").get().count).toBe(changesAfterRepair);
+    sqlite.close();
+  });
+
+  test("reseeds the demo after a reset on shared table storage", async () => {
+    const { database, sqlite } = createDatabase();
+    const env = {
+      storage: { db: database, resources: { put: async () => {}, delete: async () => {} } },
+      EDGE_EVER_ALLOW_UNAUTHENTICATED: "true",
+      EDGE_EVER_DEMO_MODE: "true",
+    };
+    const request = (path, method = "GET") => fetchEdgeEverApp(
+      new Request(`https://notes.example.com/api/v1/${path}`, { method }), env, executionContext,
+    );
+    expect((await request("notebooks")).status).toBe(200);
+    const migration = new SharedTableMigration(database);
+    await migration.start();
+    while ((await migration.advance()).phase !== "ready") {}
+    await migration.activate();
+    expect((await request("demo/reset", "POST")).status).toBe(200);
+    const detail = await (await request("memos/memo_demo_table")).json();
+    expect(detail.memo.sharedTableRevision).toBe(1);
+    expect(detail.memo.tablePreview.recordCount).toBeGreaterThan(0);
+    sqlite.close();
+  });
+
+  test("resets note typography and body font fields on demo reset", async () => {
+    const { database, sqlite } = createDatabase();
+    sqlite.query(
+      `INSERT INTO users (
+         id, username, password_hash, display_name,
+         note_body_font, note_prose_font_size, note_prose_line_height,
+         note_prose_palette, note_prose_custom_css, note_prose_custom_colors
+       ) VALUES (
+         'user_demo_prose', 'admin', 'scrypt$placeholder', 'Demo',
+         'wenkai', 20, '2', 'violet', 'p { color: red; }', '{}'
+       )`,
+    ).run();
+    const env = {
+      storage: { db: database, resources: { put: async () => {}, delete: async () => {} } },
+      EDGE_EVER_ALLOW_UNAUTHENTICATED: "true",
+      EDGE_EVER_DEMO_MODE: "true",
+    };
+    const response = await fetchEdgeEverApp(
+      new Request("https://notes.example.com/api/v1/demo/reset", { method: "POST" }),
+      env,
+      executionContext,
+    );
+    expect(response.status).toBe(200);
+    const row = sqlite.query(
+      `SELECT note_body_font, note_prose_font_size, note_prose_line_height,
+              note_prose_palette, note_prose_custom_css, note_prose_custom_colors
+       FROM users WHERE id = 'user_demo_prose'`,
+    ).get();
+    expect(row).toEqual({
+      note_body_font: null,
+      note_prose_font_size: null,
+      note_prose_line_height: null,
+      note_prose_palette: null,
+      note_prose_custom_css: null,
+      note_prose_custom_colors: null,
+    });
     sqlite.close();
   });
 

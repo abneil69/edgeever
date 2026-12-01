@@ -2,6 +2,7 @@ import {
   emptyDoc,
   hasEncryptedNoteMarker,
   markdownToDoc,
+  renderTemplateTitle,
   TemplateCreateSchema,
   TemplateUpdateSchema,
   TemplateUseSchema,
@@ -254,7 +255,13 @@ export const registerTemplateRoutes = (
 
     const memo = await createMemoRecord(c.env.storage.db, workspaceId, {
       notebookId: input.notebookId,
-      title: template.title ?? undefined,
+      title: template.title
+        ? renderTemplateTitle(template.title, {
+            locale: input.locale,
+            timeZone: input.timeZone,
+            templateName: template.name,
+          })
+        : undefined,
       contentMarkdown: template.contentMarkdown,
       tags: template.tags,
     }, getAuditActor(c), getActorLabel(c));

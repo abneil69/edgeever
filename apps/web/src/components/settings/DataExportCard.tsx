@@ -21,6 +21,7 @@ import { api, ApiRequestError } from "@/lib/api";
 import {
   EdgeEverZipImportError,
   EdgeEverZipMemoryLimitError,
+  createWorkspaceBackupSource,
   parseEdgeEverZip,
   restoreEdgeEverZipAndRefresh,
   saveEdgeEverZip,
@@ -87,16 +88,7 @@ export const DataExportCard = ({ refreshWorkspaceAfterImport }: DataExportCardPr
     setErrorMessage(null);
     try {
       await saveEdgeEverZip(
-        {
-          listNotebooks: api.listNotebooks,
-          listPrompts: api.listAiPrompts,
-          getE2eeKeyring: async () => {
-            const response = await api.getE2eeKeyring();
-            return { e2eeKeyring: response.configured ? response.keyring : null };
-          },
-          getPage: api.getJsonBackupPage,
-          getResourceResponse: api.getResourceResponse,
-        },
+        createWorkspaceBackupSource(),
         { edgeeverVersion: __EDGEEVER_APP_VERSION__, buildId: __EDGEEVER_BUILD_ID__ },
         setProgress
       );
@@ -152,6 +144,7 @@ export const DataExportCard = ({ refreshWorkspaceAfterImport }: DataExportCardPr
         {
           restoreNotebooks: api.restoreJsonNotebooks,
           restoreMemos: api.restoreJsonMemos,
+          tableRestore: api.jsonTableRestore,
           restorePrompts: api.restoreJsonAiPrompts,
           restoreE2eeKeyring: api.restoreJsonE2eeKeyring,
           createResourceRestoreSink: api.createJsonResourceRestoreSink,

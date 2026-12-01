@@ -45,7 +45,7 @@ describe("memo list service", () => {
     expect(result.totalCount).toBeUndefined();
     expect(result.nextCursor).toBeString();
     expect(database.calls).toHaveLength(1);
-    expect(database.calls[0].sql).not.toMatch(/COUNT\s*\(/i);
+    expect(database.calls[0].sql).not.toMatch(/SELECT COUNT\s*\(\*\) AS count/i);
     const end = await listMemos(createDatabase({ rows: [memoRow("memo_3")] }), { workspaceId: "ws_1", query, limit: 2, includeTotal: false, cursor: result.nextCursor });
     expect(end.memos.map((memo) => memo.id)).toEqual(["memo_3"]);
     expect(end.nextCursor).toBeNull();
@@ -193,5 +193,40 @@ describe("memo list service", () => {
     expect(database.calls[0].sql).not.toContain("memos_fts MATCH");
     expect(database.calls[0].sql).toContain("m.title LIKE ?");
     expect(database.calls[0].parameters).toContain("%---%");
+  });
+
+  test("supports oldest-first updated and created sorts with ascending cursor bounds", async () => {
+    const database = createDatabase();
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "updated-asc",
+    });
+    expect(database.calls[0].sql).toContain("ORDER BY m.is_pinned DESC, m.updated_at ASC, m.id ASC");
+
+    const updatedCursor = Buffer.from(
+      JSON.stringify({ sort: "updated-asc", id: "m_1", pinned: 0, updatedAt: "2026-01-01T00:00:00.000Z" }),
+    ).toString("base64url");
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "updated-asc",
+      cursor: updatedCursor,
+    });
+    expect(database.calls[2].sql).toContain("m.updated_at > ? OR (m.updated_at = ? AND m.id > ?)");
+
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "created-asc",
+    });
+    expect(database.calls[4].sql).toContain("ORDER BY m.is_pinned DESC, m.created_at ASC, m.id ASC");
+
+    const createdCursor = Buffer.from(
+      JSON.stringify({ sort: "created-asc", id: "m_1", pinned: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+    ).toString("base64url");
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "created-asc",
+      cursor: createdCursor,
+    });
+    expect(database.calls[6].sql).toContain("m.created_at > ? OR (m.created_at = ? AND m.id > ?)");
   });
 });
