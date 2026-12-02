@@ -76,9 +76,15 @@ export const Link = createIcon("link");
 export const List = createIcon("list");
 export const LockKeyhole = createIcon("lock");
 export const LockOpen = createIcon("unlock");
-export const Fingerprint = ({ color, ...props }: MaterialCommunityIconProps) => {
+export const Fingerprint = ({ color, size = 24, ...props }: VectorIconProps) => {
   const { resolvedTheme } = useMobileTheme();
-  return <MaterialCommunityIcons name="fingerprint" {...props} color={resolveMobileThemeColor(color as string | undefined, resolvedTheme)} />;
+  const stroke = resolveMobileThemeColor(color, resolvedTheme) ?? "#000000";
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" {...props}>
+      <Path fill="none" stroke={stroke} strokeWidth={1.8} strokeLinecap="round"
+        d="M3 12a9 9 0 0 1 18 0v2M5 18c1-2 1-4 1-6a6 6 0 0 1 12 0c0 3-.3 6-1.2 8M8.5 20c1-2.7 1-5.1 1-8a2.5 2.5 0 0 1 5 0c0 3.5-.2 7-1.4 10M12 12c0 2.5-.1 5.5-.8 8" />
+    </Svg>
+  );
 };
 export const LogOut = createIcon("log-out");
 export const Moon = createIcon("moon");

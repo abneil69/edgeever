@@ -96,7 +96,6 @@ import type {
   PluginAiGenerateRequest,
   PluginPublicFetchRequest,
   PluginPublicFetchResponse,
-  WorkspaceE2eeKeyring,
   WorkspaceE2eeKeyringResponse,
   WorkspaceE2eeKeyringUpsertInput,
 } from "@edgeever/shared";
