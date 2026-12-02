@@ -15,7 +15,7 @@ import {
   type WorkspaceE2eeKeyring,
   type WorkspaceE2eeKeyringResponse,
   type WorkspaceE2eeKeyringUpsertPayload,
-} from "@edgeever/shared";
+} from "@edgeever/shared/mobile-native";
 import { mobileE2eeCryptoProvider } from "./crypto-provider";
 
 export type MobileE2eeAutoLockMinutes = 5 | 15 | 30;

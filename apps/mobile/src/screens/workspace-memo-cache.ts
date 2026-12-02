@@ -1,5 +1,5 @@
 import { type InfiniteData, type QueryClient } from "@tanstack/react-query";
-import { emptyDoc, hasEncryptedNoteMarker, type MemoDetail, type MemoSummary, type Notebook, type TiptapDoc } from "@edgeever/shared";
+import { emptyDoc, hasEncryptedNoteMarker, type MemoDetail, type MemoSummary, type Notebook, type TiptapDoc } from "@edgeever/shared/mobile-native";
 import { listLocalMemos } from "../lib/local-mirror";
 import { memoHasExactTag } from "../lib/mobile-tags";
 import { markdownToLocalText, sortMemoSummaries } from "./workspace-utils";

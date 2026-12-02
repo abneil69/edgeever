@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { createEdgeEverClient } from "@edgeever/client";
+import type { createMobileEdgeEverClient } from "@edgeever/client/mobile";
 import { KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View } from "react-native";
 import { ActivityIndicator, Check, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, X } from "../icons";
 import { Pressable, Text, TextInput } from "../LocalizedText";
@@ -13,7 +13,7 @@ import { getMobileCatalog, useMobileLocale } from "../../lib/mobile-locale";
 import { resolveMobileThemeStyles, useMobileTheme, type MobileResolvedTheme } from "../../lib/mobile-theme";
 import { getMobileBiometricCopy } from "./biometric-copy";
 
-type MobileClient = ReturnType<typeof createEdgeEverClient>;
+type MobileClient = ReturnType<typeof createMobileEdgeEverClient>;
 
 export const MobileE2eeSetupModal = ({
   client,

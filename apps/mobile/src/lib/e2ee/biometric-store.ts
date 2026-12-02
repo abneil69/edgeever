@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
-import { decodeBase64Strict, WORKSPACE_E2EE_KEY_ID_PATTERN } from "@edgeever/shared";
+import { decodeBase64Strict, WORKSPACE_E2EE_KEY_ID_PATTERN } from "@edgeever/shared/mobile-native";
 
 const BIOMETRIC_KEY_PREFIX = "edgeever.e2ee.bio.";
 const BIOMETRIC_META_PREFIX = "edgeever.e2ee.bio.meta.";

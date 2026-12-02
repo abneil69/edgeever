@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
-import type { createEdgeEverClient } from "@edgeever/client";
-import { emptyDoc, hasEncryptedNoteMarker, type MemoDetail, type MemoSummary } from "@edgeever/shared";
+import type { createMobileEdgeEverClient } from "@edgeever/client/mobile";
+import { emptyDoc, hasEncryptedNoteMarker, type MemoDetail, type MemoSummary } from "@edgeever/shared/mobile-native";
 import { upsertLocalMemo } from "../local-mirror";
 import { mobileE2eeSession } from "./session-store";
 
@@ -38,7 +38,7 @@ export const createEncryptedMobileMemoOnline = async ({
   title = "",
   tags = [],
 }: {
-  client: ReturnType<typeof createEdgeEverClient>;
+  client: ReturnType<typeof createMobileEdgeEverClient>;
   dataScope: string;
   notebookId: string;
   title?: string;

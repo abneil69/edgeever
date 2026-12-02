@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { hasEncryptedNoteMarker } from "@edgeever/shared";
+import { hasEncryptedNoteMarker } from "@edgeever/shared/mobile-native";
 
 const MOBILE_DRAFT_PREFIX = "edgeever.mobile.memoDraft:";
 const MOBILE_NEW_DRAFT_PREFIX = "edgeever.mobile.newMemoDraft:";

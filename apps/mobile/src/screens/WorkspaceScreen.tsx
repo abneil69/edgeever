@@ -12,7 +12,7 @@ import {
   WeChatImportCleanupError,
 } from "../lib/mobile-wechat-import";
 import { uploadMobileResource } from "../lib/mobile-resource-upload";
-import type { ListMemosResponse, MemoFilterMode, MemoSortMode } from "@edgeever/client";
+import type { ListMemosResponse, MemoFilterMode, MemoSortMode } from "@edgeever/client/mobile";
 import {
   ActivityIndicator,
   Home,
@@ -29,7 +29,7 @@ import {
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { Alert, Pressable, Text } from "../components/LocalizedText";
-import { ApiRequestError } from "@edgeever/client";
+import { ApiRequestError } from "@edgeever/client/mobile";
 import {
   DEFAULT_MEMO_TITLE,
   assertMemoEncryptionTransition,
@@ -39,7 +39,7 @@ import {
   type MemoDetail,
   type MemoSummary,
   type Notebook,
-} from "@edgeever/shared";
+} from "@edgeever/shared/mobile-native";
 import { MOBILE_UI_METRICS } from "@edgeever/shared/mobile-ui";
 import { createEncryptedMobileMemoOnline, isMobileEncryptedMemo, mobileE2eeSession } from "../lib/e2ee";
 import { MobileE2eeSetupModal, MobileE2eeUnlockModal } from "../components/e2ee/MobileE2eeModals";

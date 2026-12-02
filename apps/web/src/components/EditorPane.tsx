@@ -79,6 +79,7 @@ import {
   resolveMarkdownModeContent,
 } from "./editor/editor-mode-content";
 import { useEditorMarkdownMode } from "./editor/useEditorMarkdownMode";
+import { ActiveHeadingIndicator } from "./editor/active-heading-indicator";
 import {
   ImageUploadPlaceholderExtension,
   addImageUploadPlaceholder,
@@ -1651,6 +1652,7 @@ const RichEditorPane = ({
         inline: false,
       }),
       ImageUploadPlaceholderExtension,
+      ActiveHeadingIndicator,
       Placeholder.configure({
         placeholder: () => (!isEncryptedNoteRef.current && aiSpaceShortcutEnabledRef.current)
           ? t("editor.placeholder")

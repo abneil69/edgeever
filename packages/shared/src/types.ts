@@ -5,7 +5,7 @@ import type { DiagramKind, DiagramSummaryPreview } from "./diagram";
 import type { TableSummaryPreview } from "./table";
 import type { TokenNotebookAccess, TokenNotebookAccessLevel } from "./schemas";
 
-export type NoteCreateKind = DiagramKind | "infographic" | "table" | "poster" | "encrypted";
+export type NoteCreateKind = DiagramKind | "infographic" | "table" | "poster" | "whiteboard" | "encrypted";
 
 export type Notebook = {
   id: string;
@@ -38,6 +38,7 @@ export type MemoSummary = {
   tablePreview?: TableSummaryPreview;
   infographic?: boolean;
   poster?: boolean;
+  whiteboard?: boolean;
   videoNote?: boolean;
   encrypted?: boolean;
   tags: string[];

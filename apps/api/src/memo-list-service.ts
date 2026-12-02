@@ -6,6 +6,7 @@ import {
   getDiagramSummary,
   getInfographicSummary,
   getPosterSummary,
+  getWhiteboardSummary,
   getTableSummary,
   hasEncryptedNoteMarker,
   type MemoSummary,
@@ -26,6 +27,7 @@ export type MemoSummaryRow = {
   content_text?: string | null;
   is_poster?: number;
   is_encrypted?: number;
+  is_whiteboard?: number;
   shared_table_count?: number | null;
   content_markdown?: string | null;
   tags_json: string;
@@ -101,6 +103,8 @@ export const mapMemoSummary = (row: MemoSummaryRow): MemoSummary => {
     ...getInfographicSummary(row.content_markdown),
     ...getPosterSummary(row.content_markdown),
     ...(row.is_poster !== undefined ? { poster: Boolean(row.is_poster) } : {}),
+    ...getWhiteboardSummary(row.content_markdown),
+    ...(row.is_whiteboard !== undefined ? { whiteboard: Boolean(row.is_whiteboard) } : {}),
     ...memoTableSummary(row),
     ...(encrypted ? { encrypted: true } : {}),
     tags: parseJsonArray(row.tags_json),

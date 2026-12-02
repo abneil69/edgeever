@@ -4,6 +4,8 @@ import {
   hasPosterDocumentMarker,
   parseEncryptedNoteEnvelope,
   parsePosterDocument,
+  hasWhiteboardDocumentMarker,
+  parseWhiteboardDocument,
   serializeEncryptedNoteEnvelope,
 } from "@edgeever/shared";
 import {
@@ -328,6 +330,7 @@ export const searchMemoSummaries = async (
                   m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
                   c.content_text,
                   (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster,
+                  (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard,
                   (substr(c.content_markdown, 1, 27) = '\`\`\`edgeever-encrypted-note' || char(10)) AS is_encrypted
            FROM search_matches s
            INNER JOIN memos m ON m.id = s.memo_id
@@ -353,6 +356,7 @@ export const searchMemoSummaries = async (
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
               c.content_text,
               (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster,
+              (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard,
               (substr(c.content_markdown, 1, 27) = '\`\`\`edgeever-encrypted-note' || char(10)) AS is_encrypted
        FROM memos m
        INNER JOIN memo_contents c ON c.memo_id = m.id
@@ -418,6 +422,7 @@ export const listMemosForMcp = async (
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
               c.content_text,
               (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster,
+              (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard,
               (substr(c.content_markdown, 1, 27) = '\`\`\`edgeever-encrypted-note' || char(10)) AS is_encrypted
        FROM memos m
        INNER JOIN memo_contents c ON c.memo_id = m.id
@@ -1645,6 +1650,12 @@ export const updateMemoRecord = retryAtTableCutover(async (
   }
   if (hasPosterDocumentMarker(contentMarkdown) && !parsePosterDocument(contentMarkdown)) {
     return { error: "invalid_poster", message: "Invalid poster source.", status: 400 };
+  }
+  if (hasWhiteboardDocumentMarker(current.content_markdown) && !parseWhiteboardDocument(contentMarkdown)) {
+    return { error: "whiteboard_update_required", message: "Whiteboard source must be edited on a supported client.", status: 409 };
+  }
+  if (hasWhiteboardDocumentMarker(contentMarkdown) && !parseWhiteboardDocument(contentMarkdown)) {
+    return { error: "invalid_whiteboard", message: "Invalid whiteboard source.", status: 400 };
   }
   const currentTable = parseTableDocument(current.content_markdown);
   const nextTable = parseTableDocument(contentMarkdown);

@@ -4,7 +4,7 @@ import {
   encodeBase64,
   webCryptoE2eeProvider,
   type E2eeCryptoProvider,
-} from "@edgeever/shared";
+} from "@edgeever/shared/mobile-native";
 import {
   getEdgeEverCryptoNativeModule,
   type EdgeEverCryptoNativeModule,
