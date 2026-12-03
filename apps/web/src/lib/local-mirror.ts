@@ -42,6 +42,7 @@ import { NotebookNotEmptyError, notebooksBlockedByPendingDeletes } from "@/lib/n
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
+import { getLocalActionQueueId } from "@/lib/sync-queue";
 import { assertLocalMemoReadyForEncryption } from "./e2ee/memo-encryption-guard";
 import { removeEmergencyDraft } from "./emergency-draft";
 import { removeOutlineSnapshot } from "./editor-outline-state";
@@ -280,8 +281,15 @@ export const syncLocalMirror = (scope: string) => {
 };
 
 export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: Notebook[] }> => {
-  const notebooks = await localDb.notebooks.where("scope").equals(scope).toArray();
-  const memos = await localDb.memos.where("scope").equals(scope).toArray();
+  const createKeyPrefix = getLocalActionQueueId(scope, "notebook.create", "");
+  const [notebooks, pendingCreateKeys, memos] = await localDb.transaction(
+    "r", [localDb.notebooks, localDb.syncQueue, localDb.memos], () => Promise.all([
+      localDb.notebooks.where("scope").equals(scope).toArray(),
+      localDb.syncQueue.where(":id").startsWith(createKeyPrefix).primaryKeys(),
+      localDb.memos.where("scope").equals(scope).toArray(),
+    ]),
+  );
+  const pendingCreateIds = new Set(pendingCreateKeys.map((key) => key.slice(createKeyPrefix.length)));
   const activeMemos = memos.filter((memo) => !memo.isDeleted);
   const counts = new Map<string, { count: number; last: string | null }>();
 
@@ -297,6 +305,7 @@ export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: No
       .sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name))
       .map(({ scope: _scope, ...notebook }) => ({
         ...notebook,
+        pendingCreation: pendingCreateIds.has(notebook.id),
         memoCount: counts.get(notebook.id)?.count ?? 0,
         lastMemoUpdatedAt: counts.get(notebook.id)?.last ?? null,
       })),
